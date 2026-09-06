@@ -24,6 +24,7 @@ import org.apache.poi.xwpf.usermodel.XWPFPictureData
 import org.apache.poi.xwpf.usermodel.XWPFRun
 import org.apache.poi.xwpf.usermodel.XWPFTable
 import org.apache.poi.xwpf.usermodel.XWPFTableCell
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTSectPr
 import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Base64
@@ -32,6 +33,20 @@ import java.util.Locale
 sealed class OfficeConvertResult {
     data class Success(val html: String) : OfficeConvertResult()
     data class Error(val message: String, val cause: Throwable? = null) : OfficeConvertResult()
+}
+
+data class DocSectionProps(
+    val widthPx: Int,
+    val heightPx: Int,
+    val isLandscape: Boolean,
+    val marginTopPx: Int,
+    val marginRightPx: Int,
+    val marginBottomPx: Int,
+    val marginLeftPx: Int
+) {
+    fun toPaperInlineStyle(): String {
+        return "width: ${widthPx}px; min-width: ${widthPx}px; min-height: ${heightPx}px; padding: ${marginTopPx}px ${marginRightPx}px ${marginBottomPx}px ${marginLeftPx}px;"
+    }
 }
 
 object OfficeHtmlConverter {
@@ -133,9 +148,10 @@ object OfficeHtmlConverter {
             body.mode-page {
                 background-color: #26282E;
                 padding: 24px 17px 80px 17px;
-                width: 850px;
-                min-width: 850px;
+                width: max-content;
+                min-width: 100%;
                 margin: 0 auto;
+                box-sizing: border-box;
                 font-size: 13.5px;
                 line-height: 1.5;
                 color: #1F2937;
@@ -470,9 +486,10 @@ object OfficeHtmlConverter {
                 var isExcel = document.body.className.indexOf('excel-body') !== -1;
                 document.body.className = 'mode-' + mode + (isExcel ? ' excel-body' : '');
                 var vp = document.getElementById('doc-viewport');
+                var targetWidth = document.body.getAttribute('data-doc-width') || '850';
                 if (vp) {
                     if (mode === 'page' || isExcel) {
-                        vp.setAttribute('content', 'width=850, user-scalable=yes');
+                        vp.setAttribute('content', 'width=' + targetWidth + ', user-scalable=yes');
                     } else {
                         vp.setAttribute('content', 'width=device-width, initial-scale=1.0, user-scalable=yes');
                     }
@@ -693,6 +710,103 @@ object OfficeHtmlConverter {
         return null
     }
 
+    val DEFAULT_SECTION_PROPS = DocSectionProps(
+        widthPx = 816,
+        heightPx = 1056,
+        isLandscape = false,
+        marginTopPx = 96,
+        marginRightPx = 96,
+        marginBottomPx = 96,
+        marginLeftPx = 96
+    )
+
+    fun parseSectionProps(sectPr: CTSectPr?): DocSectionProps {
+        if (sectPr == null) return DEFAULT_SECTION_PROPS
+        return try {
+            val pgSz = sectPr.pgSz
+            val pgMar = sectPr.pgMar
+
+            var rawW: Long? = null
+            var rawH: Long? = null
+            var orientStr: String? = null
+
+            if (pgSz != null) {
+                rawW = (pgSz.w as? Number)?.toLong()
+                    ?: (pgSz.w as? java.math.BigInteger)?.toLong()
+                    ?: pgSz.w?.toString()?.toLongOrNull()
+                rawH = (pgSz.h as? Number)?.toLong()
+                    ?: (pgSz.h as? java.math.BigInteger)?.toLong()
+                    ?: pgSz.h?.toString()?.toLongOrNull()
+                orientStr = pgSz.orient?.toString()
+            }
+
+            // Fallback to XML regex if pgSz was null or empty
+            val xmlText = try { sectPr.xmlText() } catch (_: Exception) { "" }
+            if (rawW == null || rawH == null) {
+                if (xmlText.isNotEmpty()) {
+                    val szTag = Regex("""<w:pgSz\s+[^>]*/>""").find(xmlText)?.value
+                    if (szTag != null) {
+                        if (rawW == null) {
+                            rawW = Regex("""w:w=["'](\d+)["']""").find(szTag)?.groupValues?.get(1)?.toLongOrNull()
+                        }
+                        if (rawH == null) {
+                            rawH = Regex("""w:h=["'](\d+)["']""").find(szTag)?.groupValues?.get(1)?.toLongOrNull()
+                        }
+                        if (orientStr == null) {
+                            orientStr = Regex("""w:orient=["']([^"']+)["']""").find(szTag)?.groupValues?.get(1)
+                        }
+                    }
+                }
+            }
+
+            var wTwips = rawW ?: 12240L
+            var hTwips = rawH ?: 15840L
+            val isLandscape = orientStr?.equals("landscape", ignoreCase = true) == true || wTwips > hTwips
+
+            if (orientStr?.equals("landscape", ignoreCase = true) == true && wTwips < hTwips) {
+                val tmp = wTwips
+                wTwips = hTwips
+                hTwips = tmp
+            }
+
+            val widthPx = if (wTwips > 0) Math.round(wTwips / 15.0).toInt() else DEFAULT_SECTION_PROPS.widthPx
+            val heightPx = if (hTwips > 0) Math.round(hTwips / 15.0).toInt() else DEFAULT_SECTION_PROPS.heightPx
+
+            fun extractTwip(value: Any?, tagRegex: String, xml: String, defaultTwips: Long): Int {
+                val direct = (value as? Number)?.toLong()
+                    ?: (value as? java.math.BigInteger)?.toLong()
+                    ?: value?.toString()?.toLongOrNull()
+                if (direct != null && direct >= 0) {
+                    return Math.round(direct / 15.0).toInt()
+                }
+                if (xml.isNotEmpty()) {
+                    val match = Regex(tagRegex).find(xml)?.groupValues?.get(1)?.toLongOrNull()
+                    if (match != null && match >= 0) {
+                        return Math.round(match / 15.0).toInt()
+                    }
+                }
+                return Math.round(defaultTwips / 15.0).toInt()
+            }
+
+            val topPx = extractTwip(pgMar?.top, """w:top=["'](\d+)["']""", xmlText, 1440L)
+            val rightPx = extractTwip(pgMar?.right, """w:right=["'](\d+)["']""", xmlText, 1440L)
+            val bottomPx = extractTwip(pgMar?.bottom, """w:bottom=["'](\d+)["']""", xmlText, 1440L)
+            val leftPx = extractTwip(pgMar?.left, """w:left=["'](\d+)["']""", xmlText, 1440L)
+
+            DocSectionProps(
+                widthPx = widthPx.coerceIn(200, 4000),
+                heightPx = heightPx.coerceIn(200, 4000),
+                isLandscape = isLandscape,
+                marginTopPx = topPx.coerceIn(0, 400),
+                marginRightPx = rightPx.coerceIn(0, 400),
+                marginBottomPx = bottomPx.coerceIn(0, 400),
+                marginLeftPx = leftPx.coerceIn(0, 400)
+            )
+        } catch (_: Exception) {
+            DEFAULT_SECTION_PROPS
+        }
+    }
+
     /**
      * Converts OOXML Word (.docx) with full styling, headers, footers, lists, colors, font sizes, tables, hyperlinks, and images.
      */
@@ -701,85 +815,122 @@ object OfficeHtmlConverter {
             val document = XWPFDocument(inputStream)
             val html = StringBuilder()
 
-            html.append("<!DOCTYPE html><html><head>")
-            html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
-            html.append("<title>").append(escapeHtml(title)).append("</title>")
-            html.append(BASE_CSS)
-            html.append("</head><body class='mode-page'><div class='doc-paper'>")
-
             val themeMap = extractThemeColors(document)
             val listCounters = mutableMapOf<String, Int>()
 
-            // 1. Render Document Headers (e.g., University Logo & Department Info)
-            for (header in document.headerList) {
-                var hasHeaderContent = false
-                val headerSb = StringBuilder()
-                headerSb.append("<div class='doc-header'>")
-                for (element in header.bodyElements) {
-                    when (element.elementType) {
-                        BodyElementType.PARAGRAPH -> {
-                            val p = element as? XWPFParagraph ?: continue
-                            if (renderParagraph(p, headerSb, document, listCounters, themeMap)) {
-                                hasHeaderContent = true
-                            }
-                        }
-                        BodyElementType.TABLE -> {
-                            val table = element as? XWPFTable ?: continue
-                            renderTable(table, headerSb, document, listCounters, themeMap)
-                            hasHeaderContent = true
-                        }
-                        else -> {}
-                    }
-                }
-                headerSb.append("</div>")
-                if (hasHeaderContent) {
-                    html.append(headerSb)
-                }
-            }
+            // Partition body elements into sections
+            data class SectionBucket(val props: DocSectionProps, val elements: List<IBodyElement>)
+            val sections = mutableListOf<SectionBucket>()
+            var currentElements = mutableListOf<IBodyElement>()
 
-            // 2. Render Main Body Elements (Paragraphs and Tables in exact sequence)
             for (element in document.bodyElements) {
-                when (element.elementType) {
-                    BodyElementType.PARAGRAPH -> {
-                        val p = element as? XWPFParagraph ?: continue
-                        renderParagraph(p, html, document, listCounters, themeMap)
+                currentElements.add(element)
+                if (element.elementType == BodyElementType.PARAGRAPH) {
+                    val p = element as? XWPFParagraph
+                    val pSectPr = p?.ctp?.pPr?.sectPr
+                    if (pSectPr != null) {
+                        val props = parseSectionProps(pSectPr)
+                        sections.add(SectionBucket(props, currentElements))
+                        currentElements = mutableListOf()
                     }
-                    BodyElementType.TABLE -> {
-                        val table = element as? XWPFTable ?: continue
-                        renderTable(table, html, document, listCounters, themeMap)
-                    }
-                    else -> {}
                 }
             }
 
-            // 3. Render Document Footers
-            for (footer in document.footerList) {
-                var hasFooterContent = false
-                val footerSb = StringBuilder()
-                footerSb.append("<div class='doc-footer'>")
-                for (element in footer.bodyElements) {
+            val bodySectPr = document.document?.body?.sectPr
+            val finalProps = parseSectionProps(bodySectPr)
+            if (currentElements.isNotEmpty() || sections.isEmpty()) {
+                sections.add(SectionBucket(finalProps, currentElements))
+            }
+
+            val maxDocWidth = sections.maxOfOrNull { it.props.widthPx } ?: DEFAULT_SECTION_PROPS.widthPx
+            val bodyWidth = maxDocWidth + 34
+
+            html.append("<!DOCTYPE html><html><head>")
+            html.append("<meta id='doc-viewport' name='viewport' content='width=").append(bodyWidth).append(", user-scalable=yes'>")
+            html.append("<title>").append(escapeHtml(title)).append("</title>")
+            html.append(BASE_CSS)
+            html.append("</head><body class='mode-page' data-doc-width='").append(bodyWidth).append("'>")
+
+            for ((sectionIdx, section) in sections.withIndex()) {
+                html.append("<div class='doc-paper' style='").append(section.props.toPaperInlineStyle()).append("'>")
+
+                // 1. Render Document Headers in the first section
+                if (sectionIdx == 0) {
+                    for (header in document.headerList) {
+                        var hasHeaderContent = false
+                        val headerSb = StringBuilder()
+                        headerSb.append("<div class='doc-header'>")
+                        for (element in header.bodyElements) {
+                            when (element.elementType) {
+                                BodyElementType.PARAGRAPH -> {
+                                    val p = element as? XWPFParagraph ?: continue
+                                    if (renderParagraph(p, headerSb, document, listCounters, themeMap)) {
+                                        hasHeaderContent = true
+                                    }
+                                }
+                                BodyElementType.TABLE -> {
+                                    val table = element as? XWPFTable ?: continue
+                                    renderTable(table, headerSb, document, listCounters, themeMap)
+                                    hasHeaderContent = true
+                                }
+                                else -> {}
+                            }
+                        }
+                        headerSb.append("</div>")
+                        if (hasHeaderContent) {
+                            html.append(headerSb)
+                        }
+                    }
+                }
+
+                // 2. Render Main Body Elements for this section
+                for (element in section.elements) {
                     when (element.elementType) {
                         BodyElementType.PARAGRAPH -> {
                             val p = element as? XWPFParagraph ?: continue
-                            if (renderParagraph(p, footerSb, document, listCounters, themeMap)) {
-                                hasFooterContent = true
-                            }
+                            renderParagraph(p, html, document, listCounters, themeMap)
                         }
                         BodyElementType.TABLE -> {
                             val table = element as? XWPFTable ?: continue
-                            renderTable(table, footerSb, document, listCounters, themeMap)
-                            hasFooterContent = true
+                            renderTable(table, html, document, listCounters, themeMap)
                         }
                         else -> {}
                     }
                 }
-                footerSb.append("</div>")
-                if (hasFooterContent) {
-                    html.append(footerSb)
+
+                // 3. Render Document Footers in the last section
+                if (sectionIdx == sections.lastIndex) {
+                    for (footer in document.footerList) {
+                        var hasFooterContent = false
+                        val footerSb = StringBuilder()
+                        footerSb.append("<div class='doc-footer'>")
+                        for (element in footer.bodyElements) {
+                            when (element.elementType) {
+                                BodyElementType.PARAGRAPH -> {
+                                    val p = element as? XWPFParagraph ?: continue
+                                    if (renderParagraph(p, footerSb, document, listCounters, themeMap)) {
+                                        hasFooterContent = true
+                                    }
+                                }
+                                BodyElementType.TABLE -> {
+                                    val table = element as? XWPFTable ?: continue
+                                    renderTable(table, footerSb, document, listCounters, themeMap)
+                                    hasFooterContent = true
+                                }
+                                else -> {}
+                            }
+                        }
+                        footerSb.append("</div>")
+                        if (hasFooterContent) {
+                            html.append(footerSb)
+                        }
+                    }
                 }
+
+                html.append("</div>")
             }
 
-            html.append("</div></body></html>")
+            html.append("</body></html>")
             document.close()
             OfficeConvertResult.Success(html.toString())
         } catch (e: Exception) {
@@ -1099,11 +1250,39 @@ object OfficeHtmlConverter {
             val picTable = doc.picturesTable
             val html = StringBuilder()
 
+            val secProps = try {
+                if (range.numSections() > 0) {
+                    val sec = range.getSection(0)
+                    val rawW = sec.pageWidth.toLong()
+                    val rawH = sec.pageHeight.toLong()
+                    val wPx = if (rawW > 0) Math.round(rawW / 15.0).toInt() else DEFAULT_SECTION_PROPS.widthPx
+                    val hPx = if (rawH > 0) Math.round(rawH / 15.0).toInt() else DEFAULT_SECTION_PROPS.heightPx
+                    val topPx = Math.round(sec.marginTop.toDouble() / 15.0).toInt()
+                    val rightPx = Math.round(sec.marginRight.toDouble() / 15.0).toInt()
+                    val bottomPx = Math.round(sec.marginBottom.toDouble() / 15.0).toInt()
+                    val leftPx = Math.round(sec.marginLeft.toDouble() / 15.0).toInt()
+                    DocSectionProps(
+                        widthPx = wPx.coerceIn(200, 4000),
+                        heightPx = hPx.coerceIn(200, 4000),
+                        isLandscape = wPx > hPx,
+                        marginTopPx = topPx.coerceIn(0, 400),
+                        marginRightPx = rightPx.coerceIn(0, 400),
+                        marginBottomPx = bottomPx.coerceIn(0, 400),
+                        marginLeftPx = leftPx.coerceIn(0, 400)
+                    )
+                } else {
+                    DEFAULT_SECTION_PROPS
+                }
+            } catch (_: Exception) {
+                DEFAULT_SECTION_PROPS
+            }
+
+            val bodyWidth = secProps.widthPx + 34
             html.append("<!DOCTYPE html><html><head>")
-            html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
+            html.append("<meta id='doc-viewport' name='viewport' content='width=").append(bodyWidth).append(", user-scalable=yes'>")
             html.append("<title>").append(escapeHtml(title)).append("</title>")
             html.append(BASE_CSS)
-            html.append("</head><body class='mode-page'><div class='doc-paper'>")
+            html.append("</head><body class='mode-page' data-doc-width='").append(bodyWidth).append("'><div class='doc-paper' style='").append(secProps.toPaperInlineStyle()).append("'>")
 
             val tableIterator = org.apache.poi.hwpf.usermodel.TableIterator(range)
             var currentTable = if (tableIterator.hasNext()) tableIterator.next() else null

@@ -116,10 +116,16 @@ class OfficeHtmlConverterTest {
             val picTable = hwpf.picturesTable
             println("HWPF picturesTable allPictures count: ${picTable.allPictures.size}")
             val range = hwpf.range
+            println("HWPF numSections: ${range.numSections()}")
+            if (range.numSections() > 0) {
+                val sec0 = range.getSection(0)
+                println("HWPF sec0: width=${sec0.pageWidth}, height=${sec0.pageHeight}, top=${sec0.marginTop}, right=${sec0.marginRight}, bottom=${sec0.marginBottom}, left=${sec0.marginLeft}")
+            }
             var matchedPics = 0
             val htmlOut = StringBuilder()
             var imgCount = 0
             var leakedCodeCount = 0
+
 
             var inFieldInstruction = false
             var currentFieldInstruction = StringBuilder()
@@ -318,5 +324,78 @@ class OfficeHtmlConverterTest {
                 println(" - ${it.value}")
             }
         }
+    }
+
+    @Test
+    fun testPageDimensionsDefaultMargins() {
+        val file = findTestFile("pbl.docx") ?: return
+        FileInputStream(file).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "pbl.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // pbl.docx is standard A4: 11909 twips = 794px width, 16834 twips = 1122px height, 1440 twips = 96px margins
+            assertTrue("HTML should contain A4 paper dimensions", html.contains("width: 794px"))
+            assertTrue("HTML should contain standard 96px padding margins", html.contains("padding: 96px 96px 96px 96px"))
+            assertTrue("HTML should contain matching viewport width", html.contains("content='width=828, user-scalable=yes'"))
+            assertTrue("HTML should contain matching data-doc-width", html.contains("data-doc-width='828'"))
+            println("Verified pbl.docx page dimensions: 794px x 1122px with 96px margins")
+        }
+    }
+
+    @Test
+    fun testPageDimensionsLandscapeAndMultiSection() {
+        val file = findTestFile("docx-preview-github/docxjs/tests/render-test/page-layout/document.docx")
+        assertNotNull("page-layout document.docx should be found", file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "page-layout.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // Verify both sections rendered
+            val paperCount = Regex("""<div class='doc-paper'""").findAll(html).count()
+            org.junit.Assert.assertEquals("Expected exactly 2 sections/pages", 2, paperCount)
+
+            // Section 0 is Portrait A4: 11906 twips = 794px width, 16838 twips = 1123px height, 1134 twips = 76px margins
+            assertTrue("Section 1 should be portrait (794px)", html.contains("width: 794px; min-width: 794px; min-height: 1123px; padding: 76px 76px 76px 76px;"))
+
+            // Section 1 is Landscape A4: 16838 twips = 1123px width, 11906 twips = 794px height, 1134 twips = 76px margins
+            assertTrue("Section 2 should be landscape (1123px)", html.contains("width: 1123px; min-width: 1123px; min-height: 794px; padding: 76px 76px 76px 76px;"))
+
+            // Viewport must scale to widest section (1123 + 34 = 1157)
+            assertTrue("Viewport should scale to landscape width 1157", html.contains("content='width=1157, user-scalable=yes'"))
+            assertTrue("Body data-doc-width should be 1157", html.contains("data-doc-width='1157'"))
+            println("Verified multi-section document with portrait (794px) and landscape (1123px) pages")
+        }
+    }
+
+    @Test
+    fun testPageDimensionsCustomMargins() {
+        val file = findTestFile("phone_doc.docx") ?: return
+        FileInputStream(file).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "phone_doc.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // phone_doc has 4 sections with custom narrow margins: top=1420 (95px), right=708 (47px), bottom=280 (19px), left=566 (38px)
+            val paperCount = Regex("""<div class='doc-paper'""").findAll(html).count()
+            println("phone_doc.docx section count: $paperCount")
+            assertTrue("Expected at least 1 section", paperCount >= 1)
+            assertTrue("HTML should contain custom margins (padding: 95px 47px 19px 38px)", html.contains("padding: 95px 47px 19px 38px"))
+            println("Verified phone_doc.docx custom margins: top 95px, right 47px, bottom 19px, left 38px")
+        }
+    }
+
+    @Test
+    fun testPageDimensionsFallback() {
+        val fallback = OfficeHtmlConverter.parseSectionProps(null)
+        org.junit.Assert.assertEquals(816, fallback.widthPx)
+        org.junit.Assert.assertEquals(1056, fallback.heightPx)
+        org.junit.Assert.assertEquals(false, fallback.isLandscape)
+        org.junit.Assert.assertEquals(96, fallback.marginTopPx)
+        org.junit.Assert.assertEquals(96, fallback.marginRightPx)
+        org.junit.Assert.assertEquals(96, fallback.marginBottomPx)
+        org.junit.Assert.assertEquals(96, fallback.marginLeftPx)
+        println("Verified fallback section properties: 816px x 1056px with 96px margins")
     }
 }
