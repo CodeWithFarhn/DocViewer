@@ -286,4 +286,37 @@ class OfficeHtmlConverterTest {
             assertTrue("Should have embedded base64 images", imgMatches > 20)
         }
     }
+
+    @Test
+    fun testThemeColorResolution() {
+        val file = findTestFile("pbl.docx") ?: return
+        FileInputStream(file).use { fis ->
+            val doc = org.apache.poi.xwpf.usermodel.XWPFDocument(fis)
+            val themeMap = OfficeHtmlConverter.extractThemeColors(doc)
+            println("Theme colors extracted from pbl.docx: $themeMap")
+            assertTrue("Expected themeMap to contain accent1", themeMap.containsKey("accent1"))
+            assertTrue("Expected themeMap to contain dk1", themeMap.containsKey("dk1"))
+            assertTrue("Expected themeMap to contain dk2", themeMap.containsKey("dk2"))
+
+            // Verify resolution with tint/shade
+            val resolvedAccent1 = OfficeHtmlConverter.resolveThemeColor("accent1", themeMap)
+            org.junit.Assert.assertEquals("4F81BD", resolvedAccent1)
+
+            val shaded = OfficeHtmlConverter.applyTintOrShade(resolvedAccent1!!, null, "BF")
+            println("Accent1 with BF shade: $shaded")
+            assertTrue("Shaded accent1 should be valid 6-char hex", shaded.length == 6)
+
+            // Verify convertWord output contains resolved colors
+            val result = FileInputStream(file).use { stream ->
+                OfficeHtmlConverter.convertWord(stream, "pbl.docx")
+            }
+            assertTrue(result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+            assertTrue("HTML should contain colored spans", html.contains("color:#"))
+            println("pbl.docx successfully converted with theme colors. Sample color spans:")
+            Regex("""color:#[0-9A-Fa-f]{6}""").findAll(html).take(5).forEach {
+                println(" - ${it.value}")
+            }
+        }
+    }
 }

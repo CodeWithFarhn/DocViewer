@@ -526,6 +526,174 @@ object OfficeHtmlConverter {
     }
 
     /**
+     * Extracts theme color palette from word/theme/theme1.xml in an XWPFDocument.
+     */
+    fun extractThemeColors(document: XWPFDocument): Map<String, String> {
+        val themeMap = mutableMapOf<String, String>()
+        try {
+            val rels = document.packagePart.getRelationshipsByType("http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme")
+            for (rel in rels) {
+                val part = document.packagePart.getRelatedPart(rel)
+                part.inputStream.use { stream ->
+                    val text = stream.bufferedReader(Charsets.UTF_8).readText()
+                    val schemeMatch = Regex("""<a:clrScheme[^>]*>([\s\S]*?)</a:clrScheme>""").find(text)
+                    if (schemeMatch != null) {
+                        val block = schemeMatch.groupValues[1]
+                        val colorMatches = Regex("""<a:([a-zA-Z0-9_]+)>[\s\S]*?<a:[a-zA-Z0-9_]+[^>]*?(?:val="([^"]+)"|lastClr="([^"]+)")""").findAll(block)
+                        for (m in colorMatches) {
+                            val tag = m.groupValues[1].lowercase(Locale.ROOT)
+                            val rawVal = m.groupValues[2].ifEmpty { m.groupValues[3] }
+                            val hex = when (rawVal) {
+                                "windowText" -> "000000"
+                                "window" -> "FFFFFF"
+                                else -> rawVal
+                            }
+                            if (hex.isNotBlank()) {
+                                themeMap[tag] = hex.uppercase(Locale.ROOT)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error extracting theme colors from relationships", e)
+        }
+
+
+        // Standard Office defaults fallback
+        themeMap.putIfAbsent("dk1", "000000")
+        themeMap.putIfAbsent("lt1", "FFFFFF")
+        themeMap.putIfAbsent("dk2", "1F497D")
+        themeMap.putIfAbsent("lt2", "EEECE1")
+        themeMap.putIfAbsent("accent1", "4F81BD")
+        themeMap.putIfAbsent("accent2", "C0504D")
+        themeMap.putIfAbsent("accent3", "9BBB59")
+        themeMap.putIfAbsent("accent4", "8064A2")
+        themeMap.putIfAbsent("accent5", "4BACC6")
+        themeMap.putIfAbsent("accent6", "F79646")
+        themeMap.putIfAbsent("hlink", "0000FF")
+        themeMap.putIfAbsent("folhlink", "800080")
+
+        return themeMap
+    }
+
+    fun resolveThemeColor(themeColorName: String?, themeMap: Map<String, String>): String? {
+        if (themeColorName.isNullOrBlank()) return null
+        val lower = themeColorName.lowercase(Locale.ROOT).trim()
+        val mappedKey = when (lower) {
+            "text1", "dark1", "dk1" -> "dk1"
+            "background1", "light1", "lt1" -> "lt1"
+            "text2", "dark2", "dk2" -> "dk2"
+            "background2", "light2", "lt2" -> "lt2"
+            "hyperlink", "hlink" -> "hlink"
+            "followedhyperlink", "folhlink" -> "folhlink"
+            else -> lower
+        }
+        return themeMap[mappedKey]
+    }
+
+    fun applyTintOrShade(baseHex: String, tintStr: String?, shadeStr: String?): String {
+        val cleanHex = baseHex.trim().removePrefix("#")
+        if (cleanHex.length != 6) return cleanHex
+        val r = cleanHex.substring(0, 2).toIntOrNull(16) ?: return cleanHex
+        val g = cleanHex.substring(2, 4).toIntOrNull(16) ?: return cleanHex
+        val b = cleanHex.substring(4, 6).toIntOrNull(16) ?: return cleanHex
+
+        var newR = r
+        var newG = g
+        var newB = b
+
+        if (!tintStr.isNullOrBlank()) {
+            val tintVal = tintStr.toIntOrNull(16) ?: 255
+            val factor = tintVal / 255.0
+            newR = (r * factor + 255 * (1.0 - factor)).toInt().coerceIn(0, 255)
+            newG = (g * factor + 255 * (1.0 - factor)).toInt().coerceIn(0, 255)
+            newB = (b * factor + 255 * (1.0 - factor)).toInt().coerceIn(0, 255)
+        } else if (!shadeStr.isNullOrBlank()) {
+            val shadeVal = shadeStr.toIntOrNull(16) ?: 255
+            val factor = shadeVal / 255.0
+            newR = (r * factor).toInt().coerceIn(0, 255)
+            newG = (g * factor).toInt().coerceIn(0, 255)
+            newB = (b * factor).toInt().coerceIn(0, 255)
+        }
+
+        return String.format("%02X%02X%02X", newR, newG, newB)
+    }
+
+    fun getEffectiveRunColor(
+        run: XWPFRun,
+        parentParagraphStyle: String?,
+        document: XWPFDocument,
+        themeMap: Map<String, String>
+    ): String? {
+        // 1. Direct color attribute on run
+        val directColor = run.color
+        if (!directColor.isNullOrBlank() && directColor != "auto" && directColor.length == 6) {
+            return directColor
+        }
+
+        // 2. Check run XML rPr for themeColor / themeTint / themeShade / val
+        try {
+            val rPrXml = run.ctr?.rPr?.xmlText() ?: ""
+            if (rPrXml.isNotEmpty()) {
+                val colorMatch = Regex("""<w:color\s+[^>]*/>""").find(rPrXml)
+                if (colorMatch != null) {
+                    val tag = colorMatch.value
+                    val valMatch = Regex("""w:val=["']([^"']+)["']""").find(tag)
+                    val directVal = valMatch?.groupValues?.get(1)
+                    if (!directVal.isNullOrBlank() && directVal != "auto" && directVal.length == 6) {
+                        return directVal
+                    }
+
+                    val themeMatch = Regex("""w:themeColor=["']([^"']+)["']""").find(tag)
+                    val themeColorAttr = themeMatch?.groupValues?.get(1)
+                    if (!themeColorAttr.isNullOrBlank()) {
+                        val baseHex = resolveThemeColor(themeColorAttr, themeMap)
+                        if (!baseHex.isNullOrBlank()) {
+                            val tintMatch = Regex("""w:themeTint=["']([^"']+)["']""").find(tag)
+                            val shadeMatch = Regex("""w:themeShade=["']([^"']+)["']""").find(tag)
+                            return applyTintOrShade(baseHex, tintMatch?.groupValues?.get(1), shadeMatch?.groupValues?.get(1))
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 3. Fallback to style-defined color
+        if (!parentParagraphStyle.isNullOrBlank()) {
+            try {
+                val styles = document.styles
+                val style = styles?.getStyle(parentParagraphStyle)
+                val styleXml = style?.ctStyle?.xmlText() ?: ""
+                if (styleXml.isNotEmpty()) {
+                    val colorMatch = Regex("""<w:color\s+[^>]*/>""").find(styleXml)
+                    if (colorMatch != null) {
+                        val tag = colorMatch.value
+                        val valMatch = Regex("""w:val=["']([^"']+)["']""").find(tag)
+                        val valStr = valMatch?.groupValues?.get(1)
+                        if (!valStr.isNullOrBlank() && valStr != "auto" && valStr.length == 6) {
+                            return valStr
+                        }
+
+                        val themeMatch = Regex("""w:themeColor=["']([^"']+)["']""").find(tag)
+                        val themeColorAttr = themeMatch?.groupValues?.get(1)
+                        if (!themeColorAttr.isNullOrBlank()) {
+                            val baseHex = resolveThemeColor(themeColorAttr, themeMap)
+                            if (!baseHex.isNullOrBlank()) {
+                                val tintMatch = Regex("""w:themeTint=["']([^"']+)["']""").find(tag)
+                                val shadeMatch = Regex("""w:themeShade=["']([^"']+)["']""").find(tag)
+                                return applyTintOrShade(baseHex, tintMatch?.groupValues?.get(1), shadeMatch?.groupValues?.get(1))
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        return null
+    }
+
+    /**
      * Converts OOXML Word (.docx) with full styling, headers, footers, lists, colors, font sizes, tables, hyperlinks, and images.
      */
     fun convertDocx(inputStream: InputStream, title: String): OfficeConvertResult {
@@ -539,6 +707,7 @@ object OfficeHtmlConverter {
             html.append(BASE_CSS)
             html.append("</head><body class='mode-page'><div class='doc-paper'>")
 
+            val themeMap = extractThemeColors(document)
             val listCounters = mutableMapOf<String, Int>()
 
             // 1. Render Document Headers (e.g., University Logo & Department Info)
@@ -550,13 +719,13 @@ object OfficeHtmlConverter {
                     when (element.elementType) {
                         BodyElementType.PARAGRAPH -> {
                             val p = element as? XWPFParagraph ?: continue
-                            if (renderParagraph(p, headerSb, document, listCounters)) {
+                            if (renderParagraph(p, headerSb, document, listCounters, themeMap)) {
                                 hasHeaderContent = true
                             }
                         }
                         BodyElementType.TABLE -> {
                             val table = element as? XWPFTable ?: continue
-                            renderTable(table, headerSb, document, listCounters)
+                            renderTable(table, headerSb, document, listCounters, themeMap)
                             hasHeaderContent = true
                         }
                         else -> {}
@@ -573,11 +742,11 @@ object OfficeHtmlConverter {
                 when (element.elementType) {
                     BodyElementType.PARAGRAPH -> {
                         val p = element as? XWPFParagraph ?: continue
-                        renderParagraph(p, html, document, listCounters)
+                        renderParagraph(p, html, document, listCounters, themeMap)
                     }
                     BodyElementType.TABLE -> {
                         val table = element as? XWPFTable ?: continue
-                        renderTable(table, html, document, listCounters)
+                        renderTable(table, html, document, listCounters, themeMap)
                     }
                     else -> {}
                 }
@@ -592,13 +761,13 @@ object OfficeHtmlConverter {
                     when (element.elementType) {
                         BodyElementType.PARAGRAPH -> {
                             val p = element as? XWPFParagraph ?: continue
-                            if (renderParagraph(p, footerSb, document, listCounters)) {
+                            if (renderParagraph(p, footerSb, document, listCounters, themeMap)) {
                                 hasFooterContent = true
                             }
                         }
                         BodyElementType.TABLE -> {
                             val table = element as? XWPFTable ?: continue
-                            renderTable(table, footerSb, document, listCounters)
+                            renderTable(table, footerSb, document, listCounters, themeMap)
                             hasFooterContent = true
                         }
                         else -> {}
@@ -627,7 +796,8 @@ object OfficeHtmlConverter {
         paragraph: XWPFParagraph,
         html: StringBuilder,
         document: XWPFDocument,
-        listCounters: MutableMap<String, Int>
+        listCounters: MutableMap<String, Int>,
+        themeMap: Map<String, String>
     ): Boolean {
         val iRuns = try { paragraph.getIRuns() } catch (_: Exception) { emptyList() }
         val rawRuns = paragraph.runs
@@ -676,6 +846,7 @@ object OfficeHtmlConverter {
 
         val runsContent = StringBuilder()
         val runsToProcess = if (iRuns.isNotEmpty()) iRuns else rawRuns
+        val styleId = paragraph.styleID ?: paragraph.style
 
         for (item in runsToProcess) {
             val run = item as? XWPFRun ?: continue
@@ -686,7 +857,7 @@ object OfficeHtmlConverter {
                 } catch (_: Exception) { "" }
             } else ""
 
-            val runContent = renderRun(run, document)
+            val runContent = renderRun(run, document, styleId, themeMap)
             if (runContent.isNotEmpty()) {
                 if (hyperlinkUrl.isNotBlank()) {
                     runsContent.append("<a href='").append(escapeHtml(hyperlinkUrl))
@@ -770,7 +941,12 @@ object OfficeHtmlConverter {
         out.append("<img class='doc-image' src='data:$mime;base64,$b64' alt='Image' />")
     }
 
-    private fun renderRun(run: XWPFRun, document: XWPFDocument): String {
+    private fun renderRun(
+        run: XWPFRun,
+        document: XWPFDocument,
+        parentParagraphStyle: String?,
+        themeMap: Map<String, String>
+    ): String {
         val out = StringBuilder()
 
         // 1. Embedded Pictures (Inline)
@@ -811,9 +987,10 @@ object OfficeHtmlConverter {
                 spanStyles.append("font-size:${fontSize.coerceAtMost(36.0)}pt;")
             }
 
-            val color = run.color
-            if (!color.isNullOrBlank() && color != "auto") {
-                spanStyles.append("color:#$color;")
+            // Resolve effective color: literal RGB, theme color with tint/shade, or style inheritance
+            val effectiveColor = getEffectiveRunColor(run, parentParagraphStyle, document, themeMap)
+            if (!effectiveColor.isNullOrBlank()) {
+                spanStyles.append("color:#$effectiveColor;")
             }
 
             val fontFamily = run.fontFamily
@@ -841,7 +1018,8 @@ object OfficeHtmlConverter {
         table: XWPFTable,
         html: StringBuilder,
         document: XWPFDocument,
-        listCounters: MutableMap<String, Int>
+        listCounters: MutableMap<String, Int>,
+        themeMap: Map<String, String>
     ) {
         html.append("<div class='table-container'><table>")
         for ((rowIndex, row) in table.rows.withIndex()) {
@@ -851,7 +1029,28 @@ object OfficeHtmlConverter {
                 val tag = if (isHeader) "th" else "td"
                 val cellStyles = StringBuilder()
 
-                val cellColor = try { cell.color } catch (_: Exception) { null }
+                val cellColor = try {
+                    var c = cell.color
+                    if (c.isNullOrBlank() || c == "auto") {
+                        val tcPr = cell.ctTc?.tcPr
+                        val shd = tcPr?.shd
+                        if (shd != null) {
+                            val xml = shd.xmlText()
+                            val themeMatch = Regex("""w:themeColor=["']([^"']+)["']""").find(xml)
+                            val themeColorAttr = themeMatch?.groupValues?.get(1)
+                            if (!themeColorAttr.isNullOrBlank()) {
+                                val baseHex = resolveThemeColor(themeColorAttr, themeMap)
+                                if (!baseHex.isNullOrBlank()) {
+                                    val tintMatch = Regex("""w:themeTint=["']([^"']+)["']""").find(xml)
+                                    val shadeMatch = Regex("""w:themeShade=["']([^"']+)["']""").find(xml)
+                                    c = applyTintOrShade(baseHex, tintMatch?.groupValues?.get(1), shadeMatch?.groupValues?.get(1))
+                                }
+                            }
+                        }
+                    }
+                    c
+                } catch (_: Exception) { null }
+
                 if (!cellColor.isNullOrBlank() && cellColor != "auto") {
                     cellStyles.append("background-color:#$cellColor;")
                 }
@@ -872,14 +1071,14 @@ object OfficeHtmlConverter {
                 val cellContent = StringBuilder()
                 for (p in cell.paragraphs) {
                     val pSb = StringBuilder()
-                    if (renderParagraph(p, pSb, document, listCounters)) {
+                    if (renderParagraph(p, pSb, document, listCounters, themeMap)) {
                         cellContent.append(pSb)
                     }
                 }
 
                 // If cell has nested tables
                 for (nestedTable in cell.tables) {
-                    renderTable(nestedTable, cellContent, document, listCounters)
+                    renderTable(nestedTable, cellContent, document, listCounters, themeMap)
                 }
 
                 html.append(if (cellContent.isNotEmpty()) cellContent else "&nbsp;")
