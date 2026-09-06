@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="44"
+    android:viewportHeight="44">
+    <!-- Squircle background -->
+    <path
+        android:fillColor="#22252C"
+        android:pathData="M10,2h24c4.4,0 8,3.6 8,8v24c0,4.4 -3.6,8 -8,8H10c-4.4,0 -8,-3.6 -8,-8V10c0,-4.4 3.6,-8 8,-8z"/>
+    <!-- Folded paper outline -->
+    <path
+        android:fillColor="#64748B"
+        android:pathData="M14,10h11l6,6v18c0,1.1 -0.9,2 -2,2H14c-1.1,0 -2,-0.9 -2,-2V12c0,-1.1 0.9,-2 2,-2z"/>
+    <!-- Fold corner flap -->
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M25,10v6h6L25,10z"/>
+    <!-- Text lines -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M16.5,21h11v2h-11zM16.5,25h11v2h-11zM16.5,29h7v2h-7z"/>
+</vector>

@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp"
+    android:background="#121212">
+
+    <TextView
+        android:id="@+id/tvTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Phase 0: Environment &amp; Risk Validation"
+        android:textColor="#FFFFFF"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:paddingBottom="12dp" />
+
+    <Button
+        android:id="@+id/btnRerun"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Re-run Tests"
+        android:backgroundTint="#2E7D32"
+        android:textColor="#FFFFFF" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Rendered PDF Page 0 (RGB_565):"
+        android:textColor="#BBBBBB"
+        android:textSize="14sp"
+        android:paddingTop="12dp"
+        android:paddingBottom="4dp" />
+
+    <ImageView
+        android:id="@+id/ivPdfPreview"
+        android:layout_width="match_parent"
+        android:layout_height="140dp"
+        android:scaleType="fitCenter"
+        android:background="#222222"
+        android:contentDescription="Rendered PDF Preview" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Execution Log:"
+        android:textColor="#BBBBBB"
+        android:textSize="14sp"
+        android:paddingTop="12dp"
+        android:paddingBottom="4dp" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="#1E1E1E"
+        android:padding="8dp">
+
+        <TextView
+            android:id="@+id/tvLog"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:textColor="#4CAF50"
+            android:textSize="12sp"
+            android:text="Running tests...\n" />
+    </ScrollView>
+
+</LinearLayout>

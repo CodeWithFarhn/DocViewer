@@ -1,0 +1,1348 @@
+package com.example.docviewer.office
+
+import android.util.Log
+import org.apache.poi.hwpf.HWPFDocument
+import org.apache.poi.hwpf.extractor.WordExtractor
+import org.apache.poi.poifs.filesystem.FileMagic
+import org.apache.poi.ss.usermodel.Cell
+import org.apache.poi.ss.usermodel.CellType
+import org.apache.poi.ss.usermodel.DataFormatter
+import org.apache.poi.ss.usermodel.DateUtil
+import org.apache.poi.ss.usermodel.HorizontalAlignment
+import org.apache.poi.ss.usermodel.Sheet
+import org.apache.poi.ss.usermodel.Workbook
+import org.apache.poi.ss.usermodel.WorkbookFactory
+import org.apache.poi.ss.util.CellRangeAddress
+import org.apache.poi.xwpf.usermodel.BodyElementType
+import org.apache.poi.xwpf.usermodel.IBodyElement
+import org.apache.poi.xwpf.usermodel.ParagraphAlignment
+import org.apache.poi.xwpf.usermodel.UnderlinePatterns
+import org.apache.poi.xwpf.usermodel.XWPFDocument
+import org.apache.poi.xwpf.usermodel.XWPFHyperlinkRun
+import org.apache.poi.xwpf.usermodel.XWPFParagraph
+import org.apache.poi.xwpf.usermodel.XWPFPictureData
+import org.apache.poi.xwpf.usermodel.XWPFRun
+import org.apache.poi.xwpf.usermodel.XWPFTable
+import org.apache.poi.xwpf.usermodel.XWPFTableCell
+import java.io.InputStream
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Locale
+
+sealed class OfficeConvertResult {
+    data class Success(val html: String) : OfficeConvertResult()
+    data class Error(val message: String, val cause: Throwable? = null) : OfficeConvertResult()
+}
+
+object OfficeHtmlConverter {
+
+    private const val TAG = "OfficeHtmlConverter"
+    private val imageCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun isCodeLike(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase(Locale.ROOT)
+
+        // 1. XML / HTML tags & attributes
+        if (lower.startsWith("<?xml") || lower.startsWith("</") ||
+            (lower.startsWith("<") && (lower.contains(">") || lower.contains(" ") || lower.contains("=") || lower.matches(Regex("""^<[a-zA-Z0-9_.]+$""")))) ||
+            lower.startsWith("android:") || lower.startsWith("tools:") || lower.startsWith("app:") ||
+            lower.startsWith("xmlns:") || lower.startsWith("style=") ||
+            lower.contains("http://schemas.android.com") || lower.contains("https://schemas.android.com") ||
+            lower.contains("/apk/res/android") ||
+            trimmed == ">" || trimmed == "/>" || trimmed.endsWith("/>") ||
+            (trimmed.startsWith("<") && trimmed.endsWith(">"))
+        ) {
+            return true
+        }
+
+        // 2. Programming keywords & structure (Java / Kotlin / XML / C++)
+        if (lower.startsWith("public ") || lower.startsWith("private ") || lower.startsWith("protected ") ||
+            lower.startsWith("import ") || lower.startsWith("package ") || lower.startsWith("@") ||
+            lower.startsWith("class ") || lower.startsWith("fun ") || lower.startsWith("void ") ||
+            lower.startsWith("val ") || lower.startsWith("var ") || lower.startsWith("int ") ||
+            lower.startsWith("boolean ") || lower.startsWith("string ") ||
+            lower.startsWith("super.") || lower.startsWith("return ") || lower.startsWith("override ") ||
+            lower.startsWith("//") || lower.startsWith("/*") || lower.startsWith("* ") ||
+            lower.startsWith("new ") || lower.startsWith("try ") || lower.startsWith("catch ") ||
+            trimmed.endsWith(";") || trimmed.endsWith("{") || trimmed.endsWith("}") ||
+            trimmed.endsWith(");") || trimmed.endsWith("()") ||
+            trimmed == "{" || trimmed == "}" || trimmed == "});" ||
+            lower.contains("findviewbyid(") || lower.contains("setcontentview(") ||
+            lower.contains("toast.maketext(") || lower.contains("startactivity(") ||
+            lower.contains("system.out.print") || lower.contains(".settext(") ||
+            lower.contains(".setonclicklistener") || lower.contains(".show()") ||
+            lower.contains("new intent(") || lower.contains("new view.onclicklistener") ||
+            lower.contains("r.layout.") || lower.contains("r.id.") || lower.contains("r.string.") ||
+            lower.contains("savedinstancestate") || lower.contains("bundle ")
+        ) {
+            return true
+        }
+
+        // 3. Lines with attribute="value"
+        if (lower.contains("=\"") || lower.contains("='")) {
+            return true
+        }
+
+        return false
+    }
+
+    fun resolveImageUrl(url: String): String {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return url
+        imageCache[url]?.let { return it }
+        try {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 2500
+            conn.readTimeout = 3000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile; rv:100.0)")
+            conn.instanceFollowRedirects = true
+            if (conn.responseCode in 200..299) {
+                val bytes = conn.inputStream.use { it.readBytes() }
+                if (bytes.isNotEmpty()) {
+                    val contentType = conn.contentType?.split(";")?.firstOrNull()?.trim() ?: "image/png"
+                    val b64 = Base64.getEncoder().encodeToString(bytes)
+                    val dataUri = "data:$contentType;base64,$b64"
+                    imageCache[url] = dataUri
+                    return dataUri
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not prefetch image: $url", e)
+        }
+        return url
+    }
+
+    private const val BASE_CSS = """
+        <style>
+            * {
+                box-sizing: border-box;
+            }
+            body {
+                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+                margin: 0;
+                padding: 0;
+                line-height: 1.6;
+                color: #1F2937;
+                word-wrap: break-word;
+                -webkit-font-smoothing: antialiased;
+                transition: background-color 0.2s ease;
+            }
+
+            /* === MODE 1: DESKTOP / PAGE VIEW === */
+            body.mode-page {
+                background-color: #26282E;
+                padding: 24px 17px 80px 17px;
+                width: 850px;
+                min-width: 850px;
+                margin: 0 auto;
+                font-size: 13.5px;
+                line-height: 1.5;
+                color: #1F2937;
+            }
+            body.mode-page .doc-paper {
+                background-color: #FFFFFF;
+                border-radius: 4px;
+                padding: 56px 48px;
+                width: 816px;
+                min-width: 816px;
+                box-sizing: border-box;
+                min-height: 1056px;
+                margin: 0 auto 32px auto;
+                box-shadow: 0 4px 28px rgba(0, 0, 0, 0.5);
+            }
+            body.mode-page .table-container {
+                width: 100%;
+                overflow-x: auto;
+                margin: 16px 0;
+            }
+            body.mode-page h1 { font-size: 22px; }
+            body.mode-page h2 { font-size: 18px; }
+            body.mode-page h3 { font-size: 16px; }
+            body.mode-page p { font-size: 13.5px; line-height: 1.5; margin: 0 0 8px 0; }
+            body.mode-page p.doc-code-line {
+                font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', Courier, monospace !important;
+                font-size: 12px !important;
+                line-height: 1.4 !important;
+                margin: 0 !important;
+                padding: 2px 10px !important;
+                background: #F1F5F9 !important;
+                border-left: 4px solid #3B82F6 !important;
+                color: #0F172A !important;
+                white-space: pre-wrap !important;
+                word-break: break-word !important;
+            }
+
+            /* === MODE 2: READING / MOBILE VIEW (True reflow & natural mobile typography) === */
+            body.mode-reading {
+                background-color: #FFFFFF;
+                padding: 20px 16px 80px 16px;
+                width: 100% !important;
+                max-width: 100% !important;
+                min-width: 0 !important;
+                margin: 0 !important;
+                font-size: 16.5px;
+                line-height: 1.65;
+                color: #1E293B;
+            }
+            body.mode-reading .doc-paper {
+                background-color: transparent !important;
+                border-radius: 0 !important;
+                padding: 0 !important;
+                max-width: 100% !important;
+                width: 100% !important;
+                min-width: 0 !important;
+                min-height: auto !important;
+                margin: 0 !important;
+                box-shadow: none !important;
+            }
+            body.mode-reading .table-container {
+                width: 100%;
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+                margin: 14px 0;
+            }
+            body.mode-reading h1 { font-size: 24px; border-bottom: 2px solid #E2E8F0; padding-bottom: 8px; margin-top: 20px; margin-bottom: 12px; }
+            body.mode-reading h2 { font-size: 20px; margin-top: 18px; margin-bottom: 10px; }
+            body.mode-reading h3 { font-size: 17px; margin-top: 14px; margin-bottom: 8px; }
+            body.mode-reading p { font-size: 16.5px; line-height: 1.65; margin: 0 0 12px 0; color: #1E293B; }
+            body.mode-reading li, body.mode-reading .doc-list-item { font-size: 16px; line-height: 1.6; margin-bottom: 8px; }
+            body.mode-reading th, body.mode-reading td { font-size: 14px; padding: 8px 10px; }
+            body.mode-reading .doc-image { max-width: 100%; height: auto; margin: 16px auto; }
+            body.mode-reading p.doc-code-line {
+                font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', Courier, monospace !important;
+                font-size: 13.5px !important;
+                line-height: 1.45 !important;
+                margin: 0 !important;
+                padding: 3px 12px !important;
+                background: #F1F5F9 !important;
+                border-left: 4px solid #3B82F6 !important;
+                color: #0F172A !important;
+                white-space: pre-wrap !important;
+                word-break: break-word !important;
+            }
+
+            /* Seamless Code Container Styling */
+            p.doc-code-line:first-of-type,
+            p:not(.doc-code-line) + p.doc-code-line {
+                margin-top: 10px !important;
+                padding-top: 6px !important;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+            }
+            p.doc-code-line {
+                border-radius: 0;
+            }
+            p.doc-code-line + p:not(.doc-code-line) {
+                margin-top: 10px !important;
+            }
+
+            /* === EXCEL OVERRIDES (NO BLACK GAP) === */
+            body.mode-page.excel-body {
+                background-color: #E2E4E8 !important;
+                padding: 16px !important;
+                width: max-content !important;
+                min-width: 850px !important;
+                margin: 0 !important;
+            }
+            body.mode-page.excel-body .doc-paper {
+                background-color: #FFFFFF !important;
+                border-radius: 4px !important;
+                box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25) !important;
+                margin: 0 !important;
+                padding: 12px !important;
+                width: max-content !important;
+                min-width: 816px !important;
+                min-height: auto !important;
+            }
+            body.mode-reading.excel-body {
+                background-color: #F8FAFC !important;
+                padding: 0 !important;
+                min-width: 0 !important;
+                width: 100% !important;
+                max-width: 100% !important;
+            }
+            body.mode-reading.excel-body .doc-paper {
+                background-color: #FFFFFF !important;
+                box-shadow: none !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                width: 100% !important;
+                max-width: 100% !important;
+                min-height: auto !important;
+                border-radius: 0 !important;
+            }
+            body.excel-body .sheet-tabs {
+                padding: 8px 12px !important;
+                background: #FFFFFF !important;
+                margin-bottom: 0 !important;
+                border-bottom: 1px solid #E5E7EB !important;
+            }
+            body.excel-body .table-container {
+                margin: 0 !important;
+                padding: 4px !important;
+            }
+
+            /* Typography Defaults */
+            h1, h2, h3, h4, h5, h6 {
+                color: #111827;
+                font-weight: 700;
+                line-height: 1.3;
+                margin-top: 20px;
+                margin-bottom: 10px;
+            }
+            h1 { border-bottom: 1px solid #E5E7EB; padding-bottom: 8px; }
+            hr {
+                border: none;
+                border-top: 1px solid #E5E7EB;
+                margin: 18px 0;
+            }
+            .align-center { text-align: center; }
+            .align-right { text-align: right; }
+            .align-left { text-align: left; }
+            .align-both { text-align: justify; }
+
+            /* Hyperlinks */
+            a {
+                color: #2563EB;
+                text-decoration: underline;
+                word-break: break-word;
+            }
+            a:hover, a:active {
+                color: #1D4ED8;
+            }
+
+            /* Lists */
+            .doc-list-item {
+                display: flex;
+                align-items: flex-start;
+                margin-bottom: 6px;
+            }
+            .doc-list-bullet {
+                flex-shrink: 0;
+                min-width: 24px;
+                font-weight: 600;
+                color: #374151;
+                user-select: none;
+            }
+            .doc-list-content {
+                flex-grow: 1;
+            }
+
+            /* Header & Footer */
+            .doc-header {
+                border-bottom: 1px solid #E5E7EB;
+                padding-bottom: 12px;
+                margin-bottom: 24px;
+                color: #4B5563;
+                font-size: 13px;
+            }
+            .doc-footer {
+                border-top: 1px solid #E5E7EB;
+                padding-top: 14px;
+                margin-top: 36px;
+                color: #6B7280;
+                font-size: 12px;
+                text-align: center;
+            }
+
+            /* Tables */
+            table {
+                border-collapse: collapse;
+                width: 100%;
+                background-color: #FFFFFF;
+                border: 1px solid #D1D5DB;
+            }
+            th, td {
+                border: 1px solid #D1D5DB;
+                padding: 8px 12px;
+                text-align: left;
+                font-size: 13.5px;
+                color: #1F2937;
+                vertical-align: top;
+            }
+            th {
+                background-color: #F3F4F6;
+                color: #111827;
+                font-weight: 600;
+            }
+
+            /* Embedded Images */
+            .doc-image {
+                max-width: 100%;
+                height: auto;
+                display: block;
+                margin: 12px auto;
+                border-radius: 2px;
+            }
+            td .doc-image, th .doc-image {
+                max-width: 100%;
+                margin: 4px auto;
+            }
+
+            /* Excel Grid */
+            .excel-grid {
+                border-collapse: collapse;
+                empty-cells: show;
+                font-family: 'Segoe UI', Calibri, Arial, sans-serif;
+                font-size: 13px;
+                min-width: 100%;
+            }
+            .excel-header-corner, .excel-col-header, .excel-row-header {
+                background: #F3F4F6;
+                color: #6B7280;
+                font-weight: 600;
+                text-align: center;
+                border: 1px solid #D1D5DB;
+                user-select: none;
+            }
+            .excel-row-header {
+                width: 44px;
+                min-width: 44px;
+                padding: 4px 6px;
+                font-size: 11.5px;
+            }
+            .excel-col-header {
+                padding: 6px 12px;
+                min-width: 64px;
+                font-size: 12px;
+            }
+            .excel-cell {
+                border: 1px solid #E5E7EB;
+                padding: 5px 8px;
+                white-space: nowrap;
+            }
+            body.mode-reading .excel-col-header,
+            body.mode-reading .excel-row-header,
+            body.mode-reading .excel-header-corner {
+                font-size: 11px;
+                padding: 3px 5px;
+            }
+            body.mode-reading .excel-cell {
+                white-space: normal;
+            }
+
+            /* Excel Sheet Tabs */
+            .sheet-tabs {
+                display: flex;
+                overflow-x: auto;
+                gap: 8px;
+                padding: 6px 0 16px 0;
+                border-bottom: 1px solid #E5E7EB;
+                margin-bottom: 16px;
+            }
+            .sheet-tab-btn {
+                background: #F3F4F6;
+                color: #4B5563;
+                border: 1px solid #D1D5DB;
+                padding: 7px 16px;
+                border-radius: 20px;
+                font-size: 13px;
+                font-weight: 500;
+                cursor: pointer;
+                white-space: nowrap;
+            }
+            .sheet-tab-btn.active {
+                background: #16A34A;
+                color: #FFFFFF;
+                border-color: #15803D;
+                font-weight: 600;
+            }
+            .sheet-view {
+                display: none;
+            }
+            .sheet-view.active {
+                display: block;
+            }
+
+            /* Plain Text Mode */
+            pre {
+                white-space: pre-wrap;
+                font-family: 'JetBrains Mono', 'Fira Code', 'Courier New', Courier, monospace;
+                font-size: 13.5px;
+                line-height: 1.55;
+                color: #111827;
+                margin: 0;
+            }
+        </style>
+        <script>
+            function setViewMode(mode) {
+                var isExcel = document.body.className.indexOf('excel-body') !== -1;
+                document.body.className = 'mode-' + mode + (isExcel ? ' excel-body' : '');
+                var vp = document.getElementById('doc-viewport');
+                if (vp) {
+                    if (mode === 'page' || isExcel) {
+                        vp.setAttribute('content', 'width=850, user-scalable=yes');
+                    } else {
+                        vp.setAttribute('content', 'width=device-width, initial-scale=1.0, user-scalable=yes');
+                    }
+                }
+            }
+            function selectSheet(index) {
+                var tabs = document.querySelectorAll('.sheet-tab-btn');
+                var views = document.querySelectorAll('.sheet-view');
+                for (var i = 0; i < tabs.length; i++) {
+                    tabs[i].classList.remove('active');
+                    views[i].classList.remove('active');
+                }
+                if (tabs[index]) tabs[index].classList.add('active');
+                if (views[index]) views[index].classList.add('active');
+            }
+        </script>
+    """
+
+    fun escapeHtml(text: String?): String {
+        if (text == null) return ""
+        val out = java.lang.StringBuilder(text.length)
+        for (c in text) {
+            when (c) {
+                '<' -> out.append("&lt;")
+                '>' -> out.append("&gt;")
+                '&' -> out.append("&amp;")
+                '"' -> out.append("&quot;")
+                '\'' -> out.append("&#39;")
+                else -> out.append(c)
+            }
+        }
+        return out.toString()
+    }
+
+    /**
+     * Converts Word (.docx or .doc) to styled HTML.
+     */
+    fun convertWord(inputStream: InputStream, title: String): OfficeConvertResult {
+        val bufferedStream = FileMagic.prepareToCheckMagic(inputStream)
+        val magic = try {
+            FileMagic.valueOf(bufferedStream)
+        } catch (_: Exception) {
+            FileMagic.UNKNOWN
+        }
+
+        return if (magic == FileMagic.OLE2 || title.lowercase(Locale.ROOT).endsWith(".doc")) {
+            convertDoc(bufferedStream, title)
+        } else {
+            convertDocx(bufferedStream, title)
+        }
+    }
+
+    /**
+     * Converts OOXML Word (.docx) with full styling, headers, footers, lists, colors, font sizes, tables, hyperlinks, and images.
+     */
+    fun convertDocx(inputStream: InputStream, title: String): OfficeConvertResult {
+        return try {
+            val document = XWPFDocument(inputStream)
+            val html = StringBuilder()
+
+            html.append("<!DOCTYPE html><html><head>")
+            html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
+            html.append("<title>").append(escapeHtml(title)).append("</title>")
+            html.append(BASE_CSS)
+            html.append("</head><body class='mode-page'><div class='doc-paper'>")
+
+            val listCounters = mutableMapOf<String, Int>()
+
+            // 1. Render Document Headers (e.g., University Logo & Department Info)
+            for (header in document.headerList) {
+                var hasHeaderContent = false
+                val headerSb = StringBuilder()
+                headerSb.append("<div class='doc-header'>")
+                for (element in header.bodyElements) {
+                    when (element.elementType) {
+                        BodyElementType.PARAGRAPH -> {
+                            val p = element as? XWPFParagraph ?: continue
+                            if (renderParagraph(p, headerSb, document, listCounters)) {
+                                hasHeaderContent = true
+                            }
+                        }
+                        BodyElementType.TABLE -> {
+                            val table = element as? XWPFTable ?: continue
+                            renderTable(table, headerSb, document, listCounters)
+                            hasHeaderContent = true
+                        }
+                        else -> {}
+                    }
+                }
+                headerSb.append("</div>")
+                if (hasHeaderContent) {
+                    html.append(headerSb)
+                }
+            }
+
+            // 2. Render Main Body Elements (Paragraphs and Tables in exact sequence)
+            for (element in document.bodyElements) {
+                when (element.elementType) {
+                    BodyElementType.PARAGRAPH -> {
+                        val p = element as? XWPFParagraph ?: continue
+                        renderParagraph(p, html, document, listCounters)
+                    }
+                    BodyElementType.TABLE -> {
+                        val table = element as? XWPFTable ?: continue
+                        renderTable(table, html, document, listCounters)
+                    }
+                    else -> {}
+                }
+            }
+
+            // 3. Render Document Footers
+            for (footer in document.footerList) {
+                var hasFooterContent = false
+                val footerSb = StringBuilder()
+                footerSb.append("<div class='doc-footer'>")
+                for (element in footer.bodyElements) {
+                    when (element.elementType) {
+                        BodyElementType.PARAGRAPH -> {
+                            val p = element as? XWPFParagraph ?: continue
+                            if (renderParagraph(p, footerSb, document, listCounters)) {
+                                hasFooterContent = true
+                            }
+                        }
+                        BodyElementType.TABLE -> {
+                            val table = element as? XWPFTable ?: continue
+                            renderTable(table, footerSb, document, listCounters)
+                            hasFooterContent = true
+                        }
+                        else -> {}
+                    }
+                }
+                footerSb.append("</div>")
+                if (hasFooterContent) {
+                    html.append(footerSb)
+                }
+            }
+
+            html.append("</div></body></html>")
+            document.close()
+            OfficeConvertResult.Success(html.toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "Error in convertDocx, falling back to convertDoc", e)
+            try {
+                convertDoc(inputStream, title)
+            } catch (e2: Exception) {
+                OfficeConvertResult.Error("Failed to parse Word document: ${e.message}", e)
+            }
+        }
+    }
+
+    private fun renderParagraph(
+        paragraph: XWPFParagraph,
+        html: StringBuilder,
+        document: XWPFDocument,
+        listCounters: MutableMap<String, Int>
+    ): Boolean {
+        val iRuns = try { paragraph.getIRuns() } catch (_: Exception) { emptyList() }
+        val rawRuns = paragraph.runs
+
+        // Check if paragraph has text or embedded pictures (inline or anchored)
+        val hasAnyPictures = rawRuns.any { run ->
+            try {
+                !run.embeddedPictures.isNullOrEmpty() ||
+                (run.ctr?.drawingList?.any { it.anchorList.isNotEmpty() } == true)
+            } catch (_: Exception) { false }
+        }
+        val text = paragraph.text
+        if (text.isNullOrBlank() && !hasAnyPictures) {
+            return false
+        }
+
+        val alignClass = when (paragraph.alignment) {
+            ParagraphAlignment.CENTER -> "align-center"
+            ParagraphAlignment.RIGHT -> "align-right"
+            ParagraphAlignment.BOTH -> "align-both"
+            else -> "align-left"
+        }
+
+        val styleBuilder = StringBuilder()
+        if (paragraph.spacingBefore > 0) {
+            styleBuilder.append("margin-top:${(paragraph.spacingBefore / 20).coerceAtMost(36)}pt;")
+        }
+        if (paragraph.spacingAfter > 0) {
+            styleBuilder.append("margin-bottom:${(paragraph.spacingAfter / 20).coerceAtMost(36)}pt;")
+        }
+        if (paragraph.indentationLeft > 0 && paragraph.numID == null) {
+            styleBuilder.append("padding-left:${(paragraph.indentationLeft / 20).coerceAtMost(72)}pt;")
+        }
+
+        val pStyle = paragraph.style?.lowercase(Locale.ROOT) ?: ""
+        val tag = when {
+            pStyle.contains("heading 1") || pStyle.contains("heading1") || pStyle == "title" -> "h1"
+            pStyle.contains("heading 2") || pStyle.contains("heading2") -> "h2"
+            pStyle.contains("heading 3") || pStyle.contains("heading3") -> "h3"
+            else -> "p"
+        }
+
+        // List / Numbering Handling
+        val numId = try { paragraph.numID } catch (_: Exception) { null }
+        val isList = numId != null
+
+        val runsContent = StringBuilder()
+        val runsToProcess = if (iRuns.isNotEmpty()) iRuns else rawRuns
+
+        for (item in runsToProcess) {
+            val run = item as? XWPFRun ?: continue
+            val hyperlinkUrl = if (run is XWPFHyperlinkRun) {
+                try {
+                    val link = run.getHyperlink(document)
+                    link?.url ?: run.anchor ?: ""
+                } catch (_: Exception) { "" }
+            } else ""
+
+            val runContent = renderRun(run, document)
+            if (runContent.isNotEmpty()) {
+                if (hyperlinkUrl.isNotBlank()) {
+                    runsContent.append("<a href='").append(escapeHtml(hyperlinkUrl))
+                        .append("' target='_blank'>").append(runContent).append("</a>")
+                } else {
+                    runsContent.append(runContent)
+                }
+            }
+        }
+
+        if (runsContent.isEmpty()) {
+            return false
+        }
+
+        if (isList) {
+            val level = try { paragraph.numIlvl?.toInt() ?: 0 } catch (_: Exception) { 0 }
+            val key = "${numId}_$level"
+            val fmt = try { paragraph.numFmt?.lowercase(Locale.ROOT) ?: "decimal" } catch (_: Exception) { "decimal" }
+
+            val bulletText = when (fmt) {
+                "bullet" -> "•"
+                "lowerletter" -> {
+                    val count = listCounters.getOrDefault(key, 0) + 1
+                    listCounters[key] = count
+                    val letter = ('a' + (count - 1) % 26).toString()
+                    "$letter."
+                }
+                "upperletter" -> {
+                    val count = listCounters.getOrDefault(key, 0) + 1
+                    listCounters[key] = count
+                    val letter = ('A' + (count - 1) % 26).toString()
+                    "$letter."
+                }
+                else -> {
+                    val count = listCounters.getOrDefault(key, 0) + 1
+                    listCounters[key] = count
+                    val lvlText = try { paragraph.numLevelText } catch (_: Exception) { null }
+                    if (!lvlText.isNullOrBlank() && lvlText.contains("%1")) {
+                        lvlText.replace("%1", count.toString())
+                    } else {
+                        "$count."
+                    }
+                }
+            }
+
+            val indentPx = 20 * level
+            html.append("<div class='doc-list-item' style='margin-left:${indentPx}px;'>")
+            html.append("<span class='doc-list-bullet'>").append(escapeHtml(bulletText)).append("</span>")
+            html.append("<div class='doc-list-content'>")
+            html.append("<").append(tag).append(" class='").append(alignClass).append("'>")
+            html.append(runsContent)
+            html.append("</").append(tag).append(">")
+            html.append("</div></div>")
+        } else {
+            val rawPlainText = paragraph.text ?: ""
+            if (isCodeLike(rawPlainText)) {
+                html.append("<p class='doc-code-line'>").append(runsContent).append("</p>")
+            } else {
+                val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
+                html.append("<").append(tag).append(" class='").append(alignClass).append("'$styleAttr>")
+                html.append(runsContent)
+                html.append("</").append(tag).append(">")
+            }
+        }
+
+        return true
+    }
+
+    private fun renderPictureData(picData: XWPFPictureData?, out: StringBuilder) {
+        val data = picData?.data ?: return
+        if (data.isEmpty()) return
+        val ext = try { picData.suggestFileExtension() ?: "png" } catch (_: Exception) { "png" }
+        val mime = when (ext.lowercase(Locale.ROOT)) {
+            "jpeg", "jpg" -> "image/jpeg"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "svg" -> "image/svg+xml"
+            else -> "image/png"
+        }
+        val b64 = Base64.getEncoder().encodeToString(data)
+        out.append("<img class='doc-image' src='data:$mime;base64,$b64' alt='Image' />")
+    }
+
+    private fun renderRun(run: XWPFRun, document: XWPFDocument): String {
+        val out = StringBuilder()
+
+        // 1. Embedded Pictures (Inline)
+        val runPics = try { run.embeddedPictures } catch (_: Exception) { null }
+        if (!runPics.isNullOrEmpty()) {
+            for (pic in runPics) {
+                renderPictureData(pic.pictureData, out)
+            }
+        }
+
+        // 2. Anchored Pictures (<wp:anchor>)
+        try {
+            val ctr = run.ctr
+            if (ctr != null) {
+                for (drawing in ctr.drawingList) {
+                    for (anchor in drawing.anchorList) {
+                        val xml = anchor.xmlText()
+                        val rIdMatch = Regex("""embed=["']([^"']+)["']""").find(xml)
+                        val rId = rIdMatch?.groupValues?.get(1)
+                        if (!rId.isNullOrBlank()) {
+                            val picData = document.getPictureDataByID(rId)
+                            if (picData != null) {
+                                renderPictureData(picData, out)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 3. Text Content & Styling
+        val runText = run.text()
+        if (!runText.isNullOrEmpty()) {
+            val spanStyles = StringBuilder()
+
+            val fontSize = try { run.fontSizeAsDouble ?: run.fontSize.toDouble() } catch (_: Exception) { -1.0 }
+            if (fontSize > 0) {
+                spanStyles.append("font-size:${fontSize.coerceAtMost(36.0)}pt;")
+            }
+
+            val color = run.color
+            if (!color.isNullOrBlank() && color != "auto") {
+                spanStyles.append("color:#$color;")
+            }
+
+            val fontFamily = run.fontFamily
+            if (!fontFamily.isNullOrBlank()) {
+                spanStyles.append("font-family:'${escapeHtml(fontFamily)}', sans-serif;")
+            }
+
+            var formatted = escapeHtml(runText).replace("\n", "<br>")
+            if (run.isBold) formatted = "<b>$formatted</b>"
+            if (run.isItalic) formatted = "<i>$formatted</i>"
+            if (run.underline != null && run.underline != UnderlinePatterns.NONE) formatted = "<u>$formatted</u>"
+            if (run.isStrikeThrough) formatted = "<s>$formatted</s>"
+
+            if (spanStyles.isNotEmpty()) {
+                out.append("<span style='$spanStyles'>").append(formatted).append("</span>")
+            } else {
+                out.append(formatted)
+            }
+        }
+
+        return out.toString()
+    }
+
+    private fun renderTable(
+        table: XWPFTable,
+        html: StringBuilder,
+        document: XWPFDocument,
+        listCounters: MutableMap<String, Int>
+    ) {
+        html.append("<div class='table-container'><table>")
+        for ((rowIndex, row) in table.rows.withIndex()) {
+            html.append("<tr>")
+            val isHeader = rowIndex == 0
+            for (cell in row.tableCells) {
+                val tag = if (isHeader) "th" else "td"
+                val cellStyles = StringBuilder()
+
+                val cellColor = try { cell.color } catch (_: Exception) { null }
+                if (!cellColor.isNullOrBlank() && cellColor != "auto") {
+                    cellStyles.append("background-color:#$cellColor;")
+                }
+
+                val vAlign = try { cell.verticalAlignment?.name?.lowercase(Locale.ROOT) } catch (_: Exception) { null }
+                if (!vAlign.isNullOrBlank()) {
+                    val cssAlign = when (vAlign) {
+                        "center" -> "middle"
+                        "bottom" -> "bottom"
+                        else -> "top"
+                    }
+                    cellStyles.append("vertical-align:$cssAlign;")
+                }
+
+                val styleAttr = if (cellStyles.isNotEmpty()) " style='$cellStyles'" else ""
+                html.append("<$tag$styleAttr>")
+
+                val cellContent = StringBuilder()
+                for (p in cell.paragraphs) {
+                    val pSb = StringBuilder()
+                    if (renderParagraph(p, pSb, document, listCounters)) {
+                        cellContent.append(pSb)
+                    }
+                }
+
+                // If cell has nested tables
+                for (nestedTable in cell.tables) {
+                    renderTable(nestedTable, cellContent, document, listCounters)
+                }
+
+                html.append(if (cellContent.isNotEmpty()) cellContent else "&nbsp;")
+                html.append("</$tag>")
+            }
+            html.append("</tr>")
+        }
+        html.append("</table></div>")
+    }
+
+    /**
+     * Converts legacy Word 97-2003 (.doc) using HWPFDocument with embedded picture extraction and field code cleaning.
+     */
+    fun convertDoc(inputStream: InputStream, title: String): OfficeConvertResult {
+        return try {
+            val doc = HWPFDocument(inputStream)
+            val range = doc.range
+            val picTable = doc.picturesTable
+            val html = StringBuilder()
+
+            html.append("<!DOCTYPE html><html><head>")
+            html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
+            html.append("<title>").append(escapeHtml(title)).append("</title>")
+            html.append(BASE_CSS)
+            html.append("</head><body class='mode-page'><div class='doc-paper'>")
+
+            val tableIterator = org.apache.poi.hwpf.usermodel.TableIterator(range)
+            var currentTable = if (tableIterator.hasNext()) tableIterator.next() else null
+
+            fun renderHwpfParagraph(p: org.apache.poi.hwpf.usermodel.Paragraph, out: StringBuilder) {
+                var inFieldInstruction = false
+                val currentFieldInstruction = StringBuilder()
+                var inFieldResult = false
+                var currentFieldType = ""
+                var currentFieldArg = ""
+                val currentFieldResultBuilder = StringBuilder()
+
+                fun finishField(target: StringBuilder) {
+                    when (currentFieldType) {
+                        "HYPERLINK" -> {
+                            val text = currentFieldResultBuilder.toString().ifEmpty { escapeHtml(currentFieldArg) }
+                            if (currentFieldArg.isNotBlank()) {
+                                target.append("<a href='").append(escapeHtml(currentFieldArg))
+                                    .append("' target='_blank'>").append(text).append("</a>")
+                            } else {
+                                target.append(text)
+                            }
+                        }
+                        "INCLUDEPICTURE" -> {
+                            val resultStr = currentFieldResultBuilder.toString()
+                            if (!resultStr.contains("<img") && currentFieldArg.isNotBlank()) {
+                                if (currentFieldArg.startsWith("http://") || currentFieldArg.startsWith("https://")) {
+                                    val resolved = resolveImageUrl(currentFieldArg)
+                                    target.append("<img class='doc-image' src='")
+                                        .append(escapeHtml(resolved))
+                                        .append("' alt='Image' />")
+                                }
+                            } else {
+                                target.append(resultStr)
+                            }
+                        }
+                        else -> {
+                            target.append(currentFieldResultBuilder)
+                        }
+                    }
+                    inFieldInstruction = false
+                    inFieldResult = false
+                    currentFieldInstruction.clear()
+                    currentFieldResultBuilder.clear()
+                    currentFieldType = ""
+                    currentFieldArg = ""
+                }
+
+                val pSb = StringBuilder()
+                for (j in 0 until p.numCharacterRuns()) {
+                    val cr = p.getCharacterRun(j)
+
+                    // 1. Embedded Picture in character run
+                    if (picTable.hasPicture(cr)) {
+                        try {
+                            val pic = picTable.extractPicture(cr, true)
+                            val b64 = java.util.Base64.getEncoder().encodeToString(pic.content)
+                            val mime = pic.mimeType ?: "image/png"
+                            val imgTag = "<img class='doc-image' src='data:$mime;base64,$b64' alt='Image' />"
+                            if (inFieldResult) {
+                                currentFieldResultBuilder.append(imgTag)
+                            } else {
+                                pSb.append(imgTag)
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to extract HWPF picture", e)
+                        }
+                        continue
+                    }
+
+                    // 2. Character-by-character scan for field markers and text
+                    val raw = cr.text()?.replace("\r", "")?.replace("\u0007", "")?.replace("\u000c", "") ?: ""
+                    var k = 0
+                    while (k < raw.length) {
+                        val ch = raw[k]
+                        when (ch) {
+                            '\u0013' -> { // Field Begin
+                                inFieldInstruction = true
+                                inFieldResult = false
+                                currentFieldInstruction.clear()
+                                currentFieldResultBuilder.clear()
+                                currentFieldType = ""
+                                currentFieldArg = ""
+                            }
+                            '\u0014' -> { // Field Separator
+                                inFieldInstruction = false
+                                inFieldResult = true
+                                val instr = currentFieldInstruction.toString().trim()
+                                when {
+                                    instr.startsWith("HYPERLINK") -> {
+                                        currentFieldType = "HYPERLINK"
+                                        val match = Regex("""HYPERLINK\s+"([^"]+)"""").find(instr)
+                                        currentFieldArg = match?.groupValues?.get(1) ?: ""
+                                    }
+                                    instr.startsWith("INCLUDEPICTURE") -> {
+                                        currentFieldType = "INCLUDEPICTURE"
+                                        val match = Regex("""INCLUDEPICTURE\s+"([^"]+)"""").find(instr)
+                                        currentFieldArg = match?.groupValues?.get(1) ?: ""
+                                    }
+                                    else -> {
+                                        currentFieldType = "OTHER"
+                                    }
+                                }
+                            }
+                            '\u0015' -> { // Field End
+                                finishField(pSb)
+                            }
+                            '\u0001' -> {
+                                // Picture placeholder char (already processed by hasPicture)
+                            }
+                            else -> {
+                                if (inFieldInstruction) {
+                                    currentFieldInstruction.append(ch)
+                                } else if (inFieldResult) {
+                                    var esc = escapeHtml(ch.toString())
+                                    if (cr.isBold) esc = "<b>$esc</b>"
+                                    if (cr.isItalic) esc = "<i>$esc</i>"
+                                    currentFieldResultBuilder.append(esc)
+                                } else {
+                                    var esc = escapeHtml(ch.toString())
+                                    if (cr.isBold) esc = "<b>$esc</b>"
+                                    if (cr.isItalic) esc = "<i>$esc</i>"
+                                    pSb.append(esc)
+                                }
+                            }
+                        }
+                        k++
+                    }
+                }
+
+                if (inFieldInstruction || inFieldResult) {
+                    finishField(pSb)
+                }
+
+                val content = pSb.toString().trim()
+                if (content.isNotEmpty()) {
+                    val rawPlainText = p.text() ?: ""
+                    if (isCodeLike(rawPlainText) || isCodeLike(content)) {
+                        out.append("<p class='doc-code-line'>").append(content).append("</p>")
+                    } else {
+                        val alignClass = when (p.justification) {
+                            1 -> "align-center"
+                            2 -> "align-right"
+                            3 -> "align-both"
+                            else -> "align-left"
+                        }
+                        val styleBuilder = StringBuilder()
+                        if (p.spacingBefore > 0) {
+                            styleBuilder.append("margin-top:${(p.spacingBefore / 20).coerceAtMost(36)}pt;")
+                        }
+                        if (p.spacingAfter > 0) {
+                            styleBuilder.append("margin-bottom:${(p.spacingAfter / 20).coerceAtMost(36)}pt;")
+                        }
+                        val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
+                        out.append("<p class='").append(alignClass).append("'$styleAttr>").append(content).append("</p>")
+                    }
+                }
+            }
+
+            for (i in 0 until range.numParagraphs()) {
+                val p = range.getParagraph(i)
+
+                if (p.isInTable) {
+                    if (currentTable != null && currentTable.numRows() > 0) {
+                        html.append("<div class='table-container'><table>")
+                        for (r in 0 until currentTable.numRows()) {
+                            val row = currentTable.getRow(r)
+                            html.append("<tr>")
+                            val isHeader = r == 0
+                            for (c in 0 until row.numCells()) {
+                                val cell = row.getCell(c)
+                                val tag = if (isHeader) "th" else "td"
+                                val cellSb = StringBuilder()
+                                for (cpIdx in 0 until cell.numParagraphs()) {
+                                    renderHwpfParagraph(cell.getParagraph(cpIdx), cellSb)
+                                }
+                                html.append("<$tag>").append(if (cellSb.isNotEmpty()) cellSb.toString() else "&nbsp;").append("</$tag>")
+                            }
+                            html.append("</tr>")
+                        }
+                        html.append("</table></div>")
+                        currentTable = if (tableIterator.hasNext()) tableIterator.next() else null
+                    }
+                    continue
+                }
+
+                renderHwpfParagraph(p, html)
+            }
+
+            html.append("</div></body></html>")
+            doc.close()
+            OfficeConvertResult.Success(html.toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "HWPFDocument failed, falling back to WordExtractor", e)
+            try {
+                val extractor = WordExtractor(inputStream)
+                val html = StringBuilder()
+
+                html.append("<!DOCTYPE html><html><head>")
+                html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
+                html.append("<title>").append(escapeHtml(title)).append("</title>")
+                html.append(BASE_CSS)
+                html.append("</head><body class='mode-page'><div class='doc-paper'>")
+
+                for (paragraph in extractor.paragraphText) {
+                    val clean = paragraph.replace("\r", "").replace("\u0007", "").replace("\u000c", "").trim()
+                    if (clean.isNotEmpty()) {
+                        html.append("<p>").append(escapeHtml(clean)).append("</p>")
+                    }
+                }
+
+                html.append("</div></body></html>")
+                extractor.close()
+                OfficeConvertResult.Success(html.toString())
+            } catch (e2: Exception) {
+                Log.e(TAG, "Error converting Word document", e2)
+                OfficeConvertResult.Error("Failed to parse Word document: ${e2.message}", e2)
+            }
+        }
+    }
+
+
+    /**
+     * Converts Excel (.xlsx or .xls) with evaluated formulas, merged cells, and clean top styling (no black bar).
+     */
+    fun convertExcel(inputStream: InputStream, title: String): OfficeConvertResult {
+        return try {
+            val workbook = WorkbookFactory.create(inputStream)
+            convertWorkbook(workbook, title)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error opening Excel workbook", e)
+            OfficeConvertResult.Error("Failed to parse Excel document: ${e.message}", e)
+        }
+    }
+
+    private fun getColumnLetter(colIndex: Int): String {
+        var col = colIndex
+        var result = ""
+        while (col >= 0) {
+            result = ('A' + (col % 26)) + result
+            col = (col / 26) - 1
+        }
+        return result
+    }
+
+    private fun convertWorkbook(workbook: Workbook, title: String): OfficeConvertResult {
+        val sheetCount = workbook.numberOfSheets
+        if (sheetCount == 0) {
+            workbook.close()
+            return OfficeConvertResult.Error("The Excel workbook does not contain any sheets.")
+        }
+
+        val html = StringBuilder()
+        html.append("<!DOCTYPE html><html><head>")
+        html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
+        html.append("<title>").append(escapeHtml(title)).append("</title>")
+        html.append(BASE_CSS)
+        html.append("</head><body class='mode-page excel-body'><div class='doc-paper excel-paper'>")
+
+        // Sheet Selector Tabs
+        if (sheetCount > 1) {
+            html.append("<div class='sheet-tabs'>")
+            for (i in 0 until sheetCount) {
+                val sheetName = workbook.getSheetName(i)
+                val activeClass = if (i == 0) "active" else ""
+                html.append("<button class='sheet-tab-btn $activeClass' onclick='selectSheet($i)'>")
+                html.append(escapeHtml(sheetName))
+                html.append("</button>")
+            }
+            html.append("</div>")
+        }
+
+        val dataFormatter = DataFormatter(Locale.getDefault())
+        val evaluator = try { workbook.creationHelper.createFormulaEvaluator() } catch (_: Exception) { null }
+
+        for (sheetIndex in 0 until sheetCount) {
+            val sheet = workbook.getSheetAt(sheetIndex)
+            val activeClass = if (sheetIndex == 0) "active" else ""
+            html.append("<div id='sheet-$sheetIndex' class='sheet-view $activeClass'>")
+            html.append("<div class='table-container'><table class='excel-grid'>")
+
+            val lastRow = sheet.lastRowNum
+            var maxCol = 0
+            for (r in 0..lastRow) {
+                val row = sheet.getRow(r) ?: continue
+                if (row.lastCellNum > maxCol) {
+                    maxCol = row.lastCellNum.toInt()
+                }
+            }
+
+            // Collect Merged Cell Ranges
+            val mergedRegions = mutableListOf<CellRangeAddress>()
+            for (m in 0 until sheet.numMergedRegions) {
+                mergedRegions.add(sheet.getMergedRegion(m))
+            }
+
+            // Render Column Headers (A, B, C, D...)
+            html.append("<tr><th class='excel-header-corner'>&nbsp;</th>")
+            for (c in 0 until maxCol) {
+                html.append("<th class='excel-col-header'>").append(getColumnLetter(c)).append("</th>")
+            }
+            html.append("</tr>")
+
+            // Render Data Rows with Row Numbers (1, 2, 3...)
+            for (rowIndex in 0..lastRow) {
+                val row = sheet.getRow(rowIndex)
+                html.append("<tr>")
+                html.append("<td class='excel-row-header'>").append(rowIndex + 1).append("</td>")
+
+                for (colIndex in 0 until maxCol) {
+                    // Check if cell is covered by a merged region
+                    var isCovered = false
+                    var rowspan = 1
+                    var colspan = 1
+
+                    for (range in mergedRegions) {
+                        if (range.isInRange(rowIndex, colIndex)) {
+                            if (rowIndex == range.firstRow && colIndex == range.firstColumn) {
+                                rowspan = range.lastRow - range.firstRow + 1
+                                colspan = range.lastColumn - range.firstColumn + 1
+                            } else {
+                                isCovered = true
+                            }
+                            break
+                        }
+                    }
+
+                    if (isCovered) {
+                        continue
+                    }
+
+                    val cell = row?.getCell(colIndex)
+                    val spanAttrs = StringBuilder()
+                    if (rowspan > 1) spanAttrs.append(" rowspan='$rowspan'")
+                    if (colspan > 1) spanAttrs.append(" colspan='$colspan'")
+
+                    val cellStyles = StringBuilder()
+                    var isBold = false
+                    var isItalic = false
+
+                    if (cell != null) {
+                        val cellStyle = cell.cellStyle
+                        if (cellStyle != null) {
+                            when (cellStyle.alignment) {
+                                HorizontalAlignment.CENTER -> cellStyles.append("text-align:center;")
+                                HorizontalAlignment.RIGHT -> cellStyles.append("text-align:right;")
+                                HorizontalAlignment.LEFT -> cellStyles.append("text-align:left;")
+                                else -> {}
+                            }
+                            try {
+                                val font = workbook.getFontAt(cellStyle.fontIndex)
+                                if (font != null) {
+                                    if (font.bold) isBold = true
+                                    if (font.italic) isItalic = true
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+
+                    val styleAttr = if (cellStyles.isNotEmpty()) " style='$cellStyles'" else ""
+                    html.append("<td class='excel-cell'$spanAttrs$styleAttr>")
+
+                    if (cell == null) {
+                        html.append("&nbsp;")
+                    } else {
+                        var cellVal = try {
+                            if (cell.cellType == CellType.FORMULA) {
+                                var formatted = ""
+                                if (evaluator != null) {
+                                    try {
+                                        formatted = dataFormatter.formatCellValue(cell, evaluator)
+                                    } catch (_: Exception) {}
+                                }
+                                if (formatted.isBlank() || formatted.startsWith("=") || formatted.contains("+") || formatted.contains("SUM(")) {
+                                    when (cell.cachedFormulaResultType) {
+                                        CellType.NUMERIC -> {
+                                            if (DateUtil.isCellDateFormatted(cell)) {
+                                                val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+                                                try { cell.dateCellValue?.let { sdf.format(it) } ?: "" } catch (_: Exception) { "" }
+                                            } else {
+                                                val num = cell.numericCellValue
+                                                if (num == num.toLong().toDouble()) num.toLong().toString() else String.format(Locale.US, "%.2f", num)
+                                            }
+                                        }
+                                        CellType.STRING -> cell.stringCellValue
+                                        CellType.BOOLEAN -> cell.booleanCellValue.toString()
+                                        else -> cell.cellFormula
+                                    }
+                                } else {
+                                    formatted
+                                }
+                            } else {
+                                dataFormatter.formatCellValue(cell)
+                            }
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        if (cellVal.isBlank()) {
+                            cellVal = "&nbsp;"
+                        } else {
+                            cellVal = escapeHtml(cellVal)
+                            if (isBold) cellVal = "<b>$cellVal</b>"
+                            if (isItalic) cellVal = "<i>$cellVal</i>"
+                        }
+                        html.append(cellVal)
+                    }
+
+                    html.append("</td>")
+                }
+                html.append("</tr>")
+            }
+
+            html.append("</table></div></div>")
+        }
+
+        html.append("</div></body></html>")
+        workbook.close()
+        return OfficeConvertResult.Success(html.toString())
+    }
+
+    /**
+     * Plain text viewer (.txt).
+     */
+    fun convertTxt(inputStream: InputStream, title: String): OfficeConvertResult {
+        return try {
+            val text = inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val html = StringBuilder()
+            html.append("<!DOCTYPE html><html><head>")
+            html.append("<meta id='doc-viewport' name='viewport' content='width=850, user-scalable=yes'>")
+            html.append("<title>").append(escapeHtml(title)).append("</title>")
+            html.append(BASE_CSS)
+            html.append("</head><body class='mode-page'><div class='doc-paper'><pre>")
+            html.append(escapeHtml(text))
+            html.append("</pre></div></body></html>")
+            OfficeConvertResult.Success(html.toString())
+        } catch (e: Exception) {
+            Log.e(TAG, "Error reading TXT", e)
+            OfficeConvertResult.Error("Failed to read text file: ${e.message}", e)
+        }
+    }
+}
