@@ -49,6 +49,19 @@ data class DocSectionProps(
     }
 }
 
+data class DocNumLevel(
+    val ilvl: Int,
+    val format: String,
+    val lvlText: String,
+    val start: Int
+)
+
+data class DocNumDefinition(
+    val numId: String,
+    val abstractNumId: String,
+    val levels: Map<Int, DocNumLevel>
+)
+
 object OfficeHtmlConverter {
 
     private const val TAG = "OfficeHtmlConverter"
@@ -336,10 +349,12 @@ object OfficeHtmlConverter {
             }
             .doc-list-bullet {
                 flex-shrink: 0;
-                min-width: 24px;
+                min-width: 28px;
                 font-weight: 600;
                 color: #374151;
                 user-select: none;
+                display: inline-block;
+                text-align: left;
             }
             .doc-list-content {
                 flex-grow: 1;
@@ -807,6 +822,243 @@ object OfficeHtmlConverter {
         }
     }
 
+    fun mapBulletChar(raw: String, ilvl: Int): String {
+        if (raw.isEmpty()) {
+            return when (ilvl % 3) {
+                0 -> "•"
+                1 -> "◦"
+                else -> "▪"
+            }
+        }
+        val firstChar = raw.first()
+        return when (firstChar) {
+            '\uf0b7', '\u2022', '\u00b7' -> "•"
+            'o', 'O', '\u25cb', '\u25e6', '\u00ba' -> "◦"
+            '\uf0a7', '\u25aa', '\u25a0', '\u25fe' -> "▪"
+            '-', '\u2013', '\u2014' -> "–"
+            '\u2713', '\u2714' -> "✓"
+            '\u27a2', '\u2794', '\u2192' -> "➔"
+            else -> {
+                if (firstChar.code in 0xF000..0xF0FF) {
+                    when (ilvl % 3) {
+                        0 -> "•"
+                        1 -> "◦"
+                        else -> "▪"
+                    }
+                } else {
+                    raw
+                }
+            }
+        }
+    }
+
+    fun toCssCounterStyle(format: String): String {
+        return when (format.lowercase(Locale.ROOT)) {
+            "decimal" -> "decimal"
+            "lowerletter" -> "lower-alpha"
+            "upperletter" -> "upper-alpha"
+            "lowerroman" -> "lower-roman"
+            "upperroman" -> "upper-roman"
+            "decimalzero" -> "decimal-leading-zero"
+            else -> "decimal"
+        }
+    }
+
+    fun escapeCssContent(text: String): String {
+        val sb = StringBuilder()
+        for (c in text) {
+            when (c) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\'' -> sb.append("\\'")
+                '\n' -> sb.append("\\a ")
+                else -> sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
+    fun buildCssCounterContent(lvlText: String, numId: String, currentIlvl: Int, levels: Map<Int, DocNumLevel>): String {
+        val tokens = mutableListOf<String>()
+        var i = 0
+        val sb = StringBuilder()
+
+        while (i < lvlText.length) {
+            if (lvlText[i] == '%' && i + 1 < lvlText.length && lvlText[i + 1].isDigit()) {
+                if (sb.isNotEmpty()) {
+                    tokens.add("\"" + escapeCssContent(sb.toString()) + "\"")
+                    sb.setLength(0)
+                }
+                val refLvl = lvlText[i + 1].digitToInt() - 1
+                val refDef = levels[refLvl]
+                val cssFmt = toCssCounterStyle(refDef?.format ?: "decimal")
+                tokens.add("counter(cnt-${numId}-${refLvl}, $cssFmt)")
+                i += 2
+            } else {
+                sb.append(lvlText[i])
+                i++
+            }
+        }
+        if (sb.isNotEmpty()) {
+            tokens.add("\"" + escapeCssContent(sb.toString()) + "\"")
+        }
+
+        if (tokens.isEmpty()) {
+            val cssFmt = toCssCounterStyle(levels[currentIlvl]?.format ?: "decimal")
+            tokens.add("counter(cnt-${numId}-${currentIlvl}, $cssFmt)")
+            tokens.add("\".\"")
+        }
+        return tokens.joinToString(" ")
+    }
+
+    fun isBulletLevel(lvl: DocNumLevel?): Boolean {
+        if (lvl == null) return false
+        if (lvl.format.lowercase(Locale.ROOT) == "bullet") return true
+        val text = lvl.lvlText
+        if (text.isBlank()) return false
+        val firstCode = text.first().code
+        return firstCode in 0xF000..0xF0FF || text == "o" || text == "▪" || text == "•" || text == "◦" || text == "–" || text == "—"
+    }
+
+    fun extractNumberingDefinitions(document: XWPFDocument): Map<String, DocNumDefinition> {
+        val result = mutableMapOf<String, DocNumDefinition>()
+
+        // 1. Primary: parse word/numbering.xml directly from package relationships (fast, complete, and robust)
+        try {
+            val rels = document.packagePart.getRelationshipsByType("http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering")
+            for (rel in rels) {
+                val part = document.packagePart.getRelatedPart(rel)
+                part.inputStream.use { stream ->
+                    val xml = stream.bufferedReader(Charsets.UTF_8).readText()
+                    val absMap = mutableMapOf<String, MutableMap<Int, DocNumLevel>>()
+                    val absMatches = Regex("""<w:abstractNum\s+[^>]*w:abstractNumId=["']([^"']+)["'][^>]*>([\s\S]*?)</w:abstractNum>""").findAll(xml)
+                    for (am in absMatches) {
+                        val absId = am.groupValues[1]
+                        val block = am.groupValues[2]
+                        val lvlMap = mutableMapOf<Int, DocNumLevel>()
+                        val lvlMatches = Regex("""<w:lvl\s+[^>]*w:ilvl=["']([^"']+)["'][^>]*>([\s\S]*?)</w:lvl>""").findAll(block)
+                        for (lm in lvlMatches) {
+                            val ilvl = lm.groupValues[1].toIntOrNull() ?: 0
+                            val lBlock = lm.groupValues[2]
+                            val fmt = Regex("""<w:numFmt\s+[^>]*w:val=["']([^"']+)["']""").find(lBlock)?.groupValues?.get(1)?.lowercase(Locale.ROOT) ?: "decimal"
+                            val txt = Regex("""<w:lvlText\s+[^>]*w:val=["']([^"']*)["']""").find(lBlock)?.groupValues?.get(1) ?: "%${ilvl + 1}."
+                            val start = Regex("""<w:start\s+[^>]*w:val=["'](\d+)["']""").find(lBlock)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                            lvlMap[ilvl] = DocNumLevel(ilvl, fmt, txt, start)
+                        }
+                        absMap[absId] = lvlMap
+                    }
+
+                    val numMatches = Regex("""<w:num\s+[^>]*w:numId=["']([^"']+)["'][^>]*>([\s\S]*?)</w:num>""").findAll(xml)
+                    for (nm in numMatches) {
+                        val numId = nm.groupValues[1]
+                        val block = nm.groupValues[2]
+                        val absRef = Regex("""<w:abstractNumId\s+[^>]*w:val=["']([^"']+)["']""").find(block)?.groupValues?.get(1) ?: ""
+                        val baseLevels = absMap[absRef] ?: emptyMap()
+                        val merged = baseLevels.toMutableMap()
+
+                        // Apply lvlOverride / startOverride if present in this <w:num>
+                        val ovMatches = Regex("""<w:lvlOverride\s+[^>]*w:ilvl=["']([^"']+)["'][^>]*>([\s\S]*?)</w:lvlOverride>""").findAll(block)
+                        for (om in ovMatches) {
+                            val ovIlvl = om.groupValues[1].toIntOrNull() ?: continue
+                            val startOv = Regex("""<w:startOverride\s+[^>]*w:val=["'](\d+)["']""").find(om.groupValues[2])?.groupValues?.get(1)?.toIntOrNull()
+                            if (startOv != null && merged.containsKey(ovIlvl)) {
+                                merged[ovIlvl] = merged[ovIlvl]!!.copy(start = startOv)
+                            }
+                        }
+
+                        result[numId] = DocNumDefinition(numId, absRef, merged)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error parsing numbering.xml part", e)
+        }
+
+        // 2. Auto-synthesize default definitions for any numId used in document paragraphs but missing from numbering.xml
+        for (p in document.paragraphs) {
+            val numId = try { p.numID?.toString() } catch (_: Exception) { null } ?: continue
+            if (numId == "0") continue
+            if (!result.containsKey(numId)) {
+                val levels = mutableMapOf<Int, DocNumLevel>()
+                val fmt = try { p.numFmt?.lowercase(Locale.ROOT) ?: "decimal" } catch (_: Exception) { "decimal" }
+                for (l in 0..8) {
+                    val isBul = fmt == "bullet"
+                    levels[l] = DocNumLevel(
+                        ilvl = l,
+                        format = fmt,
+                        lvlText = if (isBul) mapBulletChar("", l) else "%${l + 1}.",
+                        start = 1
+                    )
+                }
+                result[numId] = DocNumDefinition(numId, "synth_$numId", levels)
+            }
+        }
+
+        return result
+    }
+
+    fun generateNumberingCss(numberingMap: Map<String, DocNumDefinition>): String {
+        if (numberingMap.isEmpty()) return ""
+        val css = StringBuilder()
+        css.append("\n/* === DYNAMIC CSS COUNTERS FOR MULTI-LEVEL LISTS === */\n")
+
+        val rootResets = mutableListOf<String>()
+
+        for ((numId, def) in numberingMap) {
+            for (ilvl in 0..8) {
+                val lvl = def.levels[ilvl]
+                val startVal = (lvl?.start ?: 1) - 1
+                val isBullet = isBulletLevel(lvl)
+
+                if (!isBullet) {
+                    rootResets.add("cnt-${numId}-${ilvl} ${startVal}")
+                }
+
+                val selector = ".doc-num-${numId}-${ilvl}"
+                css.append("$selector {\n")
+                // Child levels reset when this level appears
+                if (ilvl < 8) {
+                    val childResets = (ilvl + 1..8).mapNotNull { childIlvl ->
+                        val childLvl = def.levels[childIlvl]
+                        val childIsBullet = isBulletLevel(childLvl)
+                        if (!childIsBullet) {
+                            val childStart = (childLvl?.start ?: 1) - 1
+                            "cnt-${numId}-${childIlvl} ${childStart}"
+                        } else null
+                    }
+                    if (childResets.isNotEmpty()) {
+                        css.append("  counter-reset: ${childResets.joinToString(" ")};\n")
+                    }
+                }
+                css.append("}\n")
+
+                css.append("$selector > .doc-list-bullet::before {\n")
+                if (isBullet) {
+                    val bulletChar = mapBulletChar(lvl?.lvlText ?: "", ilvl)
+                    css.append("  content: \"${escapeCssContent(bulletChar)}\";\n")
+                } else {
+                    val contentExpr = if (lvl != null && lvl.lvlText.isNotBlank()) {
+                        buildCssCounterContent(lvl.lvlText, numId, ilvl, def.levels)
+                    } else {
+                        val cssFmt = toCssCounterStyle(lvl?.format ?: "decimal")
+                        "counter(cnt-${numId}-${ilvl}, $cssFmt) \".\""
+                    }
+                    css.append("  counter-increment: cnt-${numId}-${ilvl};\n")
+                    css.append("  content: $contentExpr;\n")
+                }
+                css.append("}\n")
+            }
+        }
+
+        if (rootResets.isNotEmpty()) {
+            css.append("body.mode-page, body.mode-reading {\n")
+            css.append("  counter-reset: ${rootResets.joinToString(" ")};\n")
+            css.append("}\n")
+        }
+
+        return css.toString()
+    }
+
     /**
      * Converts OOXML Word (.docx) with full styling, headers, footers, lists, colors, font sizes, tables, hyperlinks, and images.
      */
@@ -816,7 +1068,8 @@ object OfficeHtmlConverter {
             val html = StringBuilder()
 
             val themeMap = extractThemeColors(document)
-            val listCounters = mutableMapOf<String, Int>()
+            val numberingMap = extractNumberingDefinitions(document)
+            val numberingCss = generateNumberingCss(numberingMap)
 
             // Partition body elements into sections
             data class SectionBucket(val props: DocSectionProps, val elements: List<IBodyElement>)
@@ -849,6 +1102,9 @@ object OfficeHtmlConverter {
             html.append("<meta id='doc-viewport' name='viewport' content='width=").append(bodyWidth).append(", user-scalable=yes'>")
             html.append("<title>").append(escapeHtml(title)).append("</title>")
             html.append(BASE_CSS)
+            if (numberingCss.isNotBlank()) {
+                html.append("<style>").append(numberingCss).append("</style>")
+            }
             html.append("</head><body class='mode-page' data-doc-width='").append(bodyWidth).append("'>")
 
             for ((sectionIdx, section) in sections.withIndex()) {
@@ -864,13 +1120,13 @@ object OfficeHtmlConverter {
                             when (element.elementType) {
                                 BodyElementType.PARAGRAPH -> {
                                     val p = element as? XWPFParagraph ?: continue
-                                    if (renderParagraph(p, headerSb, document, listCounters, themeMap)) {
+                                    if (renderParagraph(p, headerSb, document, themeMap)) {
                                         hasHeaderContent = true
                                     }
                                 }
                                 BodyElementType.TABLE -> {
                                     val table = element as? XWPFTable ?: continue
-                                    renderTable(table, headerSb, document, listCounters, themeMap)
+                                    renderTable(table, headerSb, document, themeMap)
                                     hasHeaderContent = true
                                 }
                                 else -> {}
@@ -888,11 +1144,11 @@ object OfficeHtmlConverter {
                     when (element.elementType) {
                         BodyElementType.PARAGRAPH -> {
                             val p = element as? XWPFParagraph ?: continue
-                            renderParagraph(p, html, document, listCounters, themeMap)
+                            renderParagraph(p, html, document, themeMap)
                         }
                         BodyElementType.TABLE -> {
                             val table = element as? XWPFTable ?: continue
-                            renderTable(table, html, document, listCounters, themeMap)
+                            renderTable(table, html, document, themeMap)
                         }
                         else -> {}
                     }
@@ -908,13 +1164,13 @@ object OfficeHtmlConverter {
                             when (element.elementType) {
                                 BodyElementType.PARAGRAPH -> {
                                     val p = element as? XWPFParagraph ?: continue
-                                    if (renderParagraph(p, footerSb, document, listCounters, themeMap)) {
+                                    if (renderParagraph(p, footerSb, document, themeMap)) {
                                         hasFooterContent = true
                                     }
                                 }
                                 BodyElementType.TABLE -> {
                                     val table = element as? XWPFTable ?: continue
-                                    renderTable(table, footerSb, document, listCounters, themeMap)
+                                    renderTable(table, footerSb, document, themeMap)
                                     hasFooterContent = true
                                 }
                                 else -> {}
@@ -947,7 +1203,6 @@ object OfficeHtmlConverter {
         paragraph: XWPFParagraph,
         html: StringBuilder,
         document: XWPFDocument,
-        listCounters: MutableMap<String, Int>,
         themeMap: Map<String, String>
     ): Boolean {
         val iRuns = try { paragraph.getIRuns() } catch (_: Exception) { emptyList() }
@@ -991,9 +1246,9 @@ object OfficeHtmlConverter {
             else -> "p"
         }
 
-        // List / Numbering Handling
-        val numId = try { paragraph.numID } catch (_: Exception) { null }
-        val isList = numId != null
+        // List / Numbering Handling (numId == "0" indicates no list in OOXML)
+        val numId = try { paragraph.numID?.toString() } catch (_: Exception) { null }
+        val isList = !numId.isNullOrBlank() && numId != "0"
 
         val runsContent = StringBuilder()
         val runsToProcess = if (iRuns.isNotEmpty()) iRuns else rawRuns
@@ -1025,38 +1280,9 @@ object OfficeHtmlConverter {
 
         if (isList) {
             val level = try { paragraph.numIlvl?.toInt() ?: 0 } catch (_: Exception) { 0 }
-            val key = "${numId}_$level"
-            val fmt = try { paragraph.numFmt?.lowercase(Locale.ROOT) ?: "decimal" } catch (_: Exception) { "decimal" }
-
-            val bulletText = when (fmt) {
-                "bullet" -> "•"
-                "lowerletter" -> {
-                    val count = listCounters.getOrDefault(key, 0) + 1
-                    listCounters[key] = count
-                    val letter = ('a' + (count - 1) % 26).toString()
-                    "$letter."
-                }
-                "upperletter" -> {
-                    val count = listCounters.getOrDefault(key, 0) + 1
-                    listCounters[key] = count
-                    val letter = ('A' + (count - 1) % 26).toString()
-                    "$letter."
-                }
-                else -> {
-                    val count = listCounters.getOrDefault(key, 0) + 1
-                    listCounters[key] = count
-                    val lvlText = try { paragraph.numLevelText } catch (_: Exception) { null }
-                    if (!lvlText.isNullOrBlank() && lvlText.contains("%1")) {
-                        lvlText.replace("%1", count.toString())
-                    } else {
-                        "$count."
-                    }
-                }
-            }
-
             val indentPx = 20 * level
-            html.append("<div class='doc-list-item' style='margin-left:${indentPx}px;'>")
-            html.append("<span class='doc-list-bullet'>").append(escapeHtml(bulletText)).append("</span>")
+            html.append("<div class='doc-list-item doc-num-${numId}-${level}' style='margin-left:${indentPx}px;'>")
+            html.append("<span class='doc-list-bullet'></span>")
             html.append("<div class='doc-list-content'>")
             html.append("<").append(tag).append(" class='").append(alignClass).append("'>")
             html.append(runsContent)
@@ -1169,7 +1395,6 @@ object OfficeHtmlConverter {
         table: XWPFTable,
         html: StringBuilder,
         document: XWPFDocument,
-        listCounters: MutableMap<String, Int>,
         themeMap: Map<String, String>
     ) {
         html.append("<div class='table-container'><table>")
@@ -1222,14 +1447,14 @@ object OfficeHtmlConverter {
                 val cellContent = StringBuilder()
                 for (p in cell.paragraphs) {
                     val pSb = StringBuilder()
-                    if (renderParagraph(p, pSb, document, listCounters, themeMap)) {
+                    if (renderParagraph(p, pSb, document, themeMap)) {
                         cellContent.append(pSb)
                     }
                 }
 
                 // If cell has nested tables
                 for (nestedTable in cell.tables) {
-                    renderTable(nestedTable, cellContent, document, listCounters, themeMap)
+                    renderTable(nestedTable, cellContent, document, themeMap)
                 }
 
                 html.append(if (cellContent.isNotEmpty()) cellContent else "&nbsp;")

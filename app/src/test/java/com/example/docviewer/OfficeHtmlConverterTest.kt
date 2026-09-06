@@ -2,6 +2,7 @@ package com.example.docviewer
 
 import com.example.docviewer.office.OfficeConvertResult
 import com.example.docviewer.office.OfficeHtmlConverter
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,14 +12,17 @@ import java.io.FileInputStream
 class OfficeHtmlConverterTest {
 
     private fun findTestFile(name: String): File? {
-        val f1 = File(name)
-        if (f1.exists()) return f1
-        val f2 = File("../$name")
-        if (f2.exists()) return f2
-        val f3 = File("app/src/main/assets/$name")
-        if (f3.exists()) return f3
-        val f4 = File("src/main/assets/$name")
-        if (f4.exists()) return f4
+        val candidates = listOf(
+            File(name),
+            File("../$name"),
+            File("app/src/main/assets/$name"),
+            File("src/main/assets/$name"),
+            File("assets/test-corpus/$name"),
+            File("../assets/test-corpus/$name")
+        )
+        for (c in candidates) {
+            if (c.exists()) return c
+        }
         return null
     }
 
@@ -29,11 +33,10 @@ class OfficeHtmlConverterTest {
             return
         }
 
-        val result = FileInputStream(file).use {
-            OfficeHtmlConverter.convertWord(it, "pbl.docx")
-        }
+        val bytes = file.readBytes()
+        val result = OfficeHtmlConverter.convertWord(bytes.inputStream(), "pbl.docx")
+        assertTrue("Conversion should succeed", result is OfficeConvertResult.Success)
 
-        assertTrue("Expected success result", result is OfficeConvertResult.Success)
         val html = (result as OfficeConvertResult.Success).html
 
         // Verify Dual Mode CSS & JS
@@ -49,8 +52,8 @@ class OfficeHtmlConverterTest {
         assertTrue("Contains hyperlink to swish or other link", html.contains("<a href='http"))
 
         // Verify Lists & Numbering
-        assertTrue("Contains list item markup", html.contains("class='doc-list-item'"))
-        assertTrue("Contains list bullet or number", html.contains("class='doc-list-bullet'"))
+        assertTrue("Contains list item markup", html.contains("doc-list-item"))
+        assertTrue("Contains list bullet or number", html.contains("doc-list-bullet"))
 
         println("Successfully verified PBL.docx conversion. HTML length: ${html.length}")
     }
@@ -397,5 +400,66 @@ class OfficeHtmlConverterTest {
         org.junit.Assert.assertEquals(96, fallback.marginBottomPx)
         org.junit.Assert.assertEquals(96, fallback.marginLeftPx)
         println("Verified fallback section properties: 816px x 1056px with 96px margins")
+    }
+
+    @Test
+    fun testMultiLevelNumberingCss() {
+        val file = findTestFile("nested_lists_3levels.docx")
+        org.junit.Assert.assertNotNull("nested_lists_3levels.docx must exist in test corpus", file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "nested_lists_3levels.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // 1. Dynamic CSS counters in <style>
+            assertTrue("Should contain DYNAMIC CSS COUNTERS comment", html.contains("DYNAMIC CSS COUNTERS FOR MULTI-LEVEL LISTS"))
+            assertTrue("Should define counter-reset on body", html.contains("body.mode-page, body.mode-reading") && html.contains("counter-reset:"))
+
+            // 2. Multi-level counter increments and formats for numId 1
+            assertTrue("Should increment counter for Level 0", html.contains("counter-increment: cnt-1-0;"))
+            assertTrue("Level 0 content should format as decimal counter", html.contains("counter(cnt-1-0, decimal)"))
+
+            assertTrue("Should increment counter for Level 1", html.contains("counter-increment: cnt-1-1;"))
+            assertTrue("Level 1 content should format as lower-alpha counter", html.contains("counter(cnt-1-1, lower-alpha)"))
+
+            assertTrue("Should increment counter for Level 2", html.contains("counter-increment: cnt-1-2;"))
+            assertTrue("Level 2 content should format as lower-roman counter", html.contains("counter(cnt-1-2, lower-roman)"))
+
+            // 3. Child counter resets when parent level appears
+            assertTrue("Level 0 must reset child counters cnt-1-1 and cnt-1-2",
+                html.contains(".doc-num-1-0 {\n  counter-reset: cnt-1-1 0 cnt-1-2 0"))
+
+            // 4. Bullet list for numId 2 (symbols: •, ◦, ▪)
+            assertTrue("Level 0 bullet should use bullet symbol", html.contains(".doc-num-2-0 > .doc-list-bullet::before") && html.contains("content: \"•\";"))
+            assertTrue("Level 1 bullet should use circle symbol", html.contains(".doc-num-2-1 > .doc-list-bullet::before") && html.contains("content: \"◦\";"))
+            assertTrue("Level 2 bullet should use square symbol", html.contains(".doc-num-2-2 > .doc-list-bullet::before") && html.contains("content: \"▪\";"))
+
+            // 5. Rendered DOM structure uses CSS counter classes and empty bullet spans
+            assertTrue("Should render doc-num-1-0 item", html.contains("class='doc-list-item doc-num-1-0'"))
+            assertTrue("Should render doc-num-1-1 item", html.contains("class='doc-list-item doc-num-1-1'"))
+            assertTrue("Should render doc-num-1-2 item", html.contains("class='doc-list-item doc-num-1-2'"))
+            assertTrue("Bullet span should be empty to receive ::before content", html.contains("<span class='doc-list-bullet'></span>"))
+
+            println("Verified multi-level CSS counter generation and HTML rendering for 3-level document")
+        }
+    }
+
+    @Test
+    fun testPblListNumberingAndNumIdZero() {
+        val file = findTestFile("pbl.docx") ?: return
+        FileInputStream(file).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "pbl.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // Paragraph 0 "ASSIGNMENT" has numId="0", which must NOT be treated as a list item
+            assertFalse("ASSIGNMENT must not have doc-num-0 class", html.contains("doc-num-0"))
+            assertTrue("ASSIGNMENT must be rendered as heading or paragraph", html.contains("ASSIGNMENT"))
+
+            // pbl.docx list items must have doc-num-1-0
+            assertTrue("Should render numbered list items", html.contains("doc-num-1-0"))
+            assertTrue("CSS should have counter-increment for cnt-1-0", html.contains("counter-increment: cnt-1-0"))
+            println("Verified pbl.docx numId=0 exclusion and valid list items rendering")
+        }
     }
 }
