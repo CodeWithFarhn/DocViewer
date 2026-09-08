@@ -1059,6 +1059,320 @@ object OfficeHtmlConverter {
         return css.toString()
     }
 
+    data class DocParagraphStyleProps(
+        val marginTopPt: Double? = null,
+        val marginBottomPt: Double? = null,
+        val lineSpacingPt: Double? = null,
+        val alignment: String? = null,
+        val indentLeftPt: Double? = null
+    )
+
+    data class DocRunStyleProps(
+        val fontFamily: String? = null,
+        val fontSizePt: Double? = null,
+        val isBold: Boolean? = null,
+        val isItalic: Boolean? = null,
+        val isUnderline: Boolean? = null,
+        val isStrike: Boolean? = null,
+        val colorHex: String? = null
+    )
+
+    data class DocStyle(
+        val styleId: String,
+        val type: String = "paragraph",
+        val name: String? = null,
+        val basedOn: String? = null,
+        val pPr: DocParagraphStyleProps = DocParagraphStyleProps(),
+        val rPr: DocRunStyleProps = DocRunStyleProps()
+    )
+
+    fun sanitizeCssClass(raw: String): String {
+        return raw.replace(Regex("""[^a-zA-Z0-9\-_]"""), "_")
+    }
+
+    fun mergeParagraphProps(parent: DocParagraphStyleProps, child: DocParagraphStyleProps): DocParagraphStyleProps {
+        return DocParagraphStyleProps(
+            marginTopPt = child.marginTopPt ?: parent.marginTopPt,
+            marginBottomPt = child.marginBottomPt ?: parent.marginBottomPt,
+            lineSpacingPt = child.lineSpacingPt ?: parent.lineSpacingPt,
+            alignment = child.alignment ?: parent.alignment,
+            indentLeftPt = child.indentLeftPt ?: parent.indentLeftPt
+        )
+    }
+
+    fun mergeRunProps(parent: DocRunStyleProps, child: DocRunStyleProps): DocRunStyleProps {
+        return DocRunStyleProps(
+            fontFamily = child.fontFamily ?: parent.fontFamily,
+            fontSizePt = child.fontSizePt ?: parent.fontSizePt,
+            isBold = child.isBold ?: parent.isBold,
+            isItalic = child.isItalic ?: parent.isItalic,
+            isUnderline = child.isUnderline ?: parent.isUnderline,
+            isStrike = child.isStrike ?: parent.isStrike,
+            colorHex = child.colorHex ?: parent.colorHex
+        )
+    }
+
+    fun extractDocumentStyles(
+        document: XWPFDocument,
+        themeMap: Map<String, String>
+    ): Pair<Pair<DocRunStyleProps, DocParagraphStyleProps>, Map<String, DocStyle>> {
+        var defaultRun = DocRunStyleProps()
+        var defaultPara = DocParagraphStyleProps()
+        val styles = mutableMapOf<String, DocStyle>()
+
+        try {
+            val rels = document.packagePart.getRelationshipsByType("http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles")
+            for (rel in rels) {
+                val part = document.packagePart.getRelatedPart(rel)
+                part.inputStream.use { stream ->
+                    val xml = stream.bufferedReader(Charsets.UTF_8).readText()
+
+                    // 1. docDefaults
+                    val docDefMatch = Regex("""<w:docDefaults>([\s\S]*?)</w:docDefaults>""").find(xml)
+                    if (docDefMatch != null) {
+                        val defBlock = docDefMatch.groupValues[1]
+
+                        // rPrDefault
+                        val rPrDefMatch = Regex("""<w:rPrDefault>([\s\S]*?)</w:rPrDefault>""").find(defBlock)
+                        if (rPrDefMatch != null) {
+                            val rb = rPrDefMatch.groupValues[1]
+                            val sz = Regex("""<w:sz\s+[^>]*w:val=["'](\d+)["']""").find(rb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(2.0)
+                            val font = Regex("""<w:rFonts\s+[^>]*w:ascii=["']([^"']+)["']""").find(rb)?.groupValues?.get(1)
+                            val fontTheme = Regex("""<w:rFonts\s+[^>]*w:asciiTheme=["']([^"']+)["']""").find(rb)?.groupValues?.get(1)
+                            val resolvedFont = font ?: fontTheme
+                            defaultRun = DocRunStyleProps(fontFamily = resolvedFont, fontSizePt = sz)
+                        }
+
+                        // pPrDefault
+                        val pPrDefMatch = Regex("""<w:pPrDefault>([\s\S]*?)</w:pPrDefault>""").find(defBlock)
+                        if (pPrDefMatch != null) {
+                            val pb = pPrDefMatch.groupValues[1]
+                            val after = Regex("""<w:spacing\s+[^>]*w:after=["'](\d+)["']""").find(pb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(20.0)
+                            val before = Regex("""<w:spacing\s+[^>]*w:before=["'](\d+)["']""").find(pb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(20.0)
+                            val jc = Regex("""<w:jc\s+[^>]*w:val=["']([^"']+)["']""").find(pb)?.groupValues?.get(1)
+                            defaultPara = DocParagraphStyleProps(marginTopPt = before, marginBottomPt = after, alignment = jc)
+                        }
+                    }
+
+                    // 2. w:style tags
+                    val styleMatches = Regex("""<w:style\s+([^>]+)>([\s\S]*?)</w:style>""").findAll(xml)
+                    for (sm in styleMatches) {
+                        val attrs = sm.groupValues[1]
+                        val body = sm.groupValues[2]
+
+                        val sid = Regex("""w:styleId=["']([^"']+)["']""").find(attrs)?.groupValues?.get(1) ?: continue
+                        val stype = Regex("""w:type=["']([^"']+)["']""").find(attrs)?.groupValues?.get(1) ?: "paragraph"
+                        val sname = Regex("""<w:name\s+[^>]*w:val=["']([^"']+)["']""").find(body)?.groupValues?.get(1)
+                        val basedOn = Regex("""<w:basedOn\s+[^>]*w:val=["']([^"']+)["']""").find(body)?.groupValues?.get(1)
+
+                        // Parse pPr
+                        var pProps = DocParagraphStyleProps()
+                        val pPrMatch = Regex("""<w:pPr>([\s\S]*?)</w:pPr>""").find(body)
+                        if (pPrMatch != null) {
+                            val pb = pPrMatch.groupValues[1]
+                            val before = Regex("""<w:spacing\s+[^>]*w:before=["'](\d+)["']""").find(pb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(20.0)
+                            val after = Regex("""<w:spacing\s+[^>]*w:after=["'](\d+)["']""").find(pb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(20.0)
+                            val jc = Regex("""<w:jc\s+[^>]*w:val=["']([^"']+)["']""").find(pb)?.groupValues?.get(1)
+                            val ind = Regex("""<w:ind\s+[^>]*w:left=["'](\d+)["']""").find(pb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(20.0)
+                            pProps = DocParagraphStyleProps(
+                                marginTopPt = before,
+                                marginBottomPt = after,
+                                alignment = jc,
+                                indentLeftPt = ind
+                            )
+                        }
+
+                        // Parse rPr
+                        var rProps = DocRunStyleProps()
+                        val rPrMatch = Regex("""<w:rPr>([\s\S]*?)</w:rPr>""").find(body)
+                        if (rPrMatch != null) {
+                            val rb = rPrMatch.groupValues[1]
+                            val sz = Regex("""<w:sz\s+[^>]*w:val=["'](\d+)["']""").find(rb)?.groupValues?.get(1)?.toDoubleOrNull()?.div(2.0)
+                            val font = Regex("""<w:rFonts\s+[^>]*w:ascii=["']([^"']+)["']""").find(rb)?.groupValues?.get(1)
+                                ?: Regex("""<w:rFonts\s+[^>]*w:hAnsi=["']([^"']+)["']""").find(rb)?.groupValues?.get(1)
+
+                            val isBold = if (Regex("""<w:b(\s+[^>]*)?/>""").containsMatchIn(rb)) {
+                                !Regex("""<w:b\s+[^>]*w:val=["'](0|false)["']""").containsMatchIn(rb)
+                            } else null
+
+                            val isItalic = if (Regex("""<w:i(\s+[^>]*)?/>""").containsMatchIn(rb)) {
+                                !Regex("""<w:i\s+[^>]*w:val=["'](0|false)["']""").containsMatchIn(rb)
+                            } else null
+
+                            val isUnderline = if (Regex("""<w:u(\s+[^>]*)?/>""").containsMatchIn(rb)) {
+                                !Regex("""<w:u\s+[^>]*w:val=["'](none|0|false)["']""").containsMatchIn(rb)
+                            } else null
+
+                            val isStrike = if (Regex("""<w:strike(\s+[^>]*)?/>""").containsMatchIn(rb)) {
+                                !Regex("""<w:strike\s+[^>]*w:val=["'](0|false)["']""").containsMatchIn(rb)
+                            } else null
+
+                            // Color resolution
+                            var colorHex: String? = null
+                            val colorTag = Regex("""<w:color\s+[^>]*/>""").find(rb)?.value
+                            if (colorTag != null) {
+                                val directVal = Regex("""w:val=["']([^"']+)["']""").find(colorTag)?.groupValues?.get(1)
+                                if (!directVal.isNullOrBlank() && directVal != "auto" && directVal.length == 6) {
+                                    colorHex = directVal
+                                } else {
+                                    val themeAttr = Regex("""w:themeColor=["']([^"']+)["']""").find(colorTag)?.groupValues?.get(1)
+                                    if (!themeAttr.isNullOrBlank()) {
+                                        val base = resolveThemeColor(themeAttr, themeMap)
+                                        if (!base.isNullOrBlank()) {
+                                            val tint = Regex("""w:themeTint=["']([^"']+)["']""").find(colorTag)?.groupValues?.get(1)
+                                            val shade = Regex("""w:themeShade=["']([^"']+)["']""").find(colorTag)?.groupValues?.get(1)
+                                            colorHex = applyTintOrShade(base, tint, shade)
+                                        }
+                                    }
+                                }
+                            }
+
+                            rProps = DocRunStyleProps(
+                                fontFamily = font,
+                                fontSizePt = sz,
+                                isBold = isBold,
+                                isItalic = isItalic,
+                                isUnderline = isUnderline,
+                                isStrike = isStrike,
+                                colorHex = colorHex
+                            )
+                        }
+
+                        styles[sid] = DocStyle(
+                            styleId = sid,
+                            type = stype,
+                            name = sname,
+                            basedOn = basedOn,
+                            pPr = pProps,
+                            rPr = rProps
+                        )
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error extracting styles.xml", e)
+        }
+
+        return Pair(Pair(defaultRun, defaultPara), styles)
+    }
+
+    fun resolveStyleCascade(
+        docDefaults: Pair<DocRunStyleProps, DocParagraphStyleProps>,
+        styles: Map<String, DocStyle>
+    ): Map<String, DocStyle> {
+        val (defaultRun, defaultPara) = docDefaults
+        val resolved = mutableMapOf<String, DocStyle>()
+
+        fun resolve(sid: String, visited: MutableSet<String>): DocStyle {
+            resolved[sid]?.let { return it }
+            val raw = styles[sid] ?: return DocStyle(styleId = sid)
+            if (sid in visited) return raw // Prevent infinite cycles
+
+            visited.add(sid)
+            val parent = if (!raw.basedOn.isNullOrBlank()) {
+                resolve(raw.basedOn, visited)
+            } else null
+            visited.remove(sid)
+
+            val basePara = parent?.pPr ?: if (raw.type == "paragraph") defaultPara else DocParagraphStyleProps()
+            val baseRun = parent?.rPr ?: if (raw.type == "paragraph") defaultRun else DocRunStyleProps()
+
+            val mergedP = mergeParagraphProps(basePara, raw.pPr)
+            val mergedR = mergeRunProps(baseRun, raw.rPr)
+
+            val effective = raw.copy(pPr = mergedP, rPr = mergedR)
+            resolved[sid] = effective
+            return effective
+        }
+
+        for (sid in styles.keys) {
+            resolve(sid, mutableSetOf())
+        }
+
+        return resolved
+    }
+
+    fun generateStylesCss(
+        docDefaults: Pair<DocRunStyleProps, DocParagraphStyleProps>,
+        cascadedStyles: Map<String, DocStyle>
+    ): String {
+        val (defaultRun, defaultPara) = docDefaults
+        val css = StringBuilder()
+        css.append("\n/* === DOCUMENT DEFAULTS & STYLE HIERARCHY CASCADE === */\n")
+
+        // Base document typography from docDefaults
+        val baseRules = StringBuilder()
+        if (!defaultRun.fontFamily.isNullOrBlank()) {
+            baseRules.append("  font-family: '${escapeHtml(defaultRun.fontFamily)}', sans-serif;\n")
+        }
+        if (defaultRun.fontSizePt != null && defaultRun.fontSizePt > 0) {
+            baseRules.append("  font-size: ${defaultRun.fontSizePt}pt;\n")
+        }
+        if (defaultPara.marginBottomPt != null && defaultPara.marginBottomPt > 0) {
+            baseRules.append("  margin-bottom: ${defaultPara.marginBottomPt.coerceAtMost(36.0)}pt;\n")
+        }
+        if (baseRules.isNotEmpty()) {
+            css.append("body.mode-page .doc-paper, body.mode-reading .doc-reading-card {\n")
+            css.append(baseRules)
+            css.append("}\n")
+        }
+
+        // Styles
+        for ((sid, style) in cascadedStyles) {
+            val rules = StringBuilder()
+            val p = style.pPr
+            val r = style.rPr
+
+            if (!r.fontFamily.isNullOrBlank()) {
+                rules.append("  font-family: '${escapeHtml(r.fontFamily)}', sans-serif;\n")
+            }
+            if (r.fontSizePt != null && r.fontSizePt > 0) {
+                rules.append("  font-size: ${r.fontSizePt.coerceAtMost(72.0)}pt;\n")
+            }
+            if (r.isBold == true) rules.append("  font-weight: 700;\n")
+            else if (r.isBold == false) rules.append("  font-weight: 400;\n")
+
+            if (r.isItalic == true) rules.append("  font-style: italic;\n")
+            else if (r.isItalic == false) rules.append("  font-style: normal;\n")
+
+            if (r.isUnderline == true && r.isStrike == true) rules.append("  text-decoration: underline line-through;\n")
+            else if (r.isUnderline == true) rules.append("  text-decoration: underline;\n")
+            else if (r.isStrike == true) rules.append("  text-decoration: line-through;\n")
+
+            if (!r.colorHex.isNullOrBlank()) {
+                rules.append("  color: #${r.colorHex};\n")
+            }
+
+            if (p.marginTopPt != null && p.marginTopPt > 0) {
+                rules.append("  margin-top: ${p.marginTopPt.coerceAtMost(36.0)}pt;\n")
+            }
+            if (p.marginBottomPt != null && p.marginBottomPt >= 0) {
+                rules.append("  margin-bottom: ${p.marginBottomPt.coerceAtMost(36.0)}pt;\n")
+            }
+            if (!p.alignment.isNullOrBlank()) {
+                val align = when (p.alignment.lowercase(Locale.ROOT)) {
+                    "center" -> "center"
+                    "right" -> "right"
+                    "both" -> "justify"
+                    else -> "left"
+                }
+                rules.append("  text-align: $align;\n")
+            }
+            if (p.indentLeftPt != null && p.indentLeftPt > 0) {
+                rules.append("  padding-left: ${p.indentLeftPt.coerceAtMost(72.0)}pt;\n")
+            }
+
+            if (rules.isNotEmpty()) {
+                val cls = sanitizeCssClass(sid)
+                css.append(".doc-style-$cls {\n")
+                css.append(rules)
+                css.append("}\n")
+            }
+        }
+
+        return css.toString()
+    }
+
     /**
      * Converts OOXML Word (.docx) with full styling, headers, footers, lists, colors, font sizes, tables, hyperlinks, and images.
      */
@@ -1070,6 +1384,9 @@ object OfficeHtmlConverter {
             val themeMap = extractThemeColors(document)
             val numberingMap = extractNumberingDefinitions(document)
             val numberingCss = generateNumberingCss(numberingMap)
+            val (docDefaults, stylesMap) = extractDocumentStyles(document, themeMap)
+            val cascadedStyles = resolveStyleCascade(docDefaults, stylesMap)
+            val stylesCss = generateStylesCss(docDefaults, cascadedStyles)
 
             // Partition body elements into sections
             data class SectionBucket(val props: DocSectionProps, val elements: List<IBodyElement>)
@@ -1104,6 +1421,9 @@ object OfficeHtmlConverter {
             html.append(BASE_CSS)
             if (numberingCss.isNotBlank()) {
                 html.append("<style>").append(numberingCss).append("</style>")
+            }
+            if (stylesCss.isNotBlank()) {
+                html.append("<style>").append(stylesCss).append("</style>")
             }
             html.append("</head><body class='mode-page' data-doc-width='").append(bodyWidth).append("'>")
 
@@ -1278,13 +1598,16 @@ object OfficeHtmlConverter {
             return false
         }
 
+        val styleClass = if (!styleId.isNullOrBlank()) " doc-style-${sanitizeCssClass(styleId)}" else ""
+
         if (isList) {
             val level = try { paragraph.numIlvl?.toInt() ?: 0 } catch (_: Exception) { 0 }
             val indentPx = 20 * level
+            val classAttr = "$alignClass$styleClass".trim()
             html.append("<div class='doc-list-item doc-num-${numId}-${level}' style='margin-left:${indentPx}px;'>")
             html.append("<span class='doc-list-bullet'></span>")
             html.append("<div class='doc-list-content'>")
-            html.append("<").append(tag).append(" class='").append(alignClass).append("'>")
+            html.append("<").append(tag).append(" class='").append(classAttr).append("'>")
             html.append(runsContent)
             html.append("</").append(tag).append(">")
             html.append("</div></div>")
@@ -1293,8 +1616,9 @@ object OfficeHtmlConverter {
             if (isCodeLike(rawPlainText)) {
                 html.append("<p class='doc-code-line'>").append(runsContent).append("</p>")
             } else {
+                val classAttr = "$alignClass$styleClass".trim()
                 val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
-                html.append("<").append(tag).append(" class='").append(alignClass).append("'$styleAttr>")
+                html.append("<").append(tag).append(" class='").append(classAttr).append("'$styleAttr>")
                 html.append(runsContent)
                 html.append("</").append(tag).append(">")
             }
@@ -1358,6 +1682,10 @@ object OfficeHtmlConverter {
         val runText = run.text()
         if (!runText.isNullOrEmpty()) {
             val spanStyles = StringBuilder()
+            val charStyleId = try {
+                run.style ?: Regex("""<w:rStyle\s+[^>]*w:val=["']([^"']+)["']""").find(run.ctr?.rPr?.xmlText() ?: "")?.groupValues?.get(1)
+            } catch (_: Exception) { null }
+            val charStyleClass = if (!charStyleId.isNullOrBlank()) "doc-style-${sanitizeCssClass(charStyleId)}" else ""
 
             val fontSize = try { run.fontSizeAsDouble ?: run.fontSize.toDouble() } catch (_: Exception) { -1.0 }
             if (fontSize > 0) {
@@ -1381,8 +1709,10 @@ object OfficeHtmlConverter {
             if (run.underline != null && run.underline != UnderlinePatterns.NONE) formatted = "<u>$formatted</u>"
             if (run.isStrikeThrough) formatted = "<s>$formatted</s>"
 
-            if (spanStyles.isNotEmpty()) {
-                out.append("<span style='$spanStyles'>").append(formatted).append("</span>")
+            if (spanStyles.isNotEmpty() || charStyleClass.isNotEmpty()) {
+                val classAttr = if (charStyleClass.isNotEmpty()) " class='$charStyleClass'" else ""
+                val styleAttr = if (spanStyles.isNotEmpty()) " style='$spanStyles'" else ""
+                out.append("<span$classAttr$styleAttr>").append(formatted).append("</span>")
             } else {
                 out.append(formatted)
             }

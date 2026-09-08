@@ -462,4 +462,37 @@ class OfficeHtmlConverterTest {
             println("Verified pbl.docx numId=0 exclusion and valid list items rendering")
         }
     }
+
+    @Test
+    fun testStyleHierarchyCascade() {
+        val file = findTestFile("pbl.docx")
+        org.junit.Assert.assertNotNull("pbl.docx must exist in test corpus", file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "pbl.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // 1. Style cascade CSS section present
+            assertTrue("Should contain style hierarchy comment", html.contains("DOCUMENT DEFAULTS & STYLE HIERARCHY CASCADE"))
+
+            // 2. Heading1 inherits from Normal, has Calisto MT, bold, 14pt, center
+            assertTrue("Should contain .doc-style-Heading1 rule", html.contains(".doc-style-Heading1"))
+            assertTrue("Heading1 should have Calisto MT font", html.contains("font-family: 'Calisto MT'"))
+            assertTrue("Heading1 should have 14.0pt font-size", html.contains("font-size: 14.0pt;"))
+            assertTrue("Heading1 should have bold font-weight", html.contains("font-weight: 700;"))
+            assertTrue("Heading1 should have center text-align", html.contains("text-align: center;"))
+
+            // 3. Heading2 has theme accent color and margin-top
+            assertTrue("Should contain .doc-style-Heading2 rule", html.contains(".doc-style-Heading2"))
+            assertTrue("Heading2 should have accent color", html.contains("color: #365F91;") || html.contains("color: #4F81BD;"))
+            assertTrue("Heading2 should have margin-top", html.contains("margin-top: 2.0pt;"))
+
+            // 4. HTML elements have style classes attached
+            assertTrue("HTML should have element with doc-style-Heading1", html.contains("doc-style-Heading1"))
+            assertTrue("HTML should have element with doc-style-Heading2", html.contains("doc-style-Heading2"))
+            assertTrue("HTML should have element with doc-style-Normal", html.contains("doc-style-Normal"))
+
+            println("Verified style hierarchy cascade extraction, inheritance, and CSS classes for pbl.docx")
+        }
+    }
 }
