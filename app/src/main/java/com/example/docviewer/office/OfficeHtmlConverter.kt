@@ -42,7 +42,8 @@ data class DocSectionProps(
     val marginTopPx: Int,
     val marginRightPx: Int,
     val marginBottomPx: Int,
-    val marginLeftPx: Int
+    val marginLeftPx: Int,
+    val sectionType: String = "nextPage"
 ) {
     fun toPaperInlineStyle(): String {
         return "width: ${widthPx}px; min-width: ${widthPx}px; min-height: ${heightPx}px; padding: ${marginTopPx}px ${marginRightPx}px ${marginBottomPx}px ${marginLeftPx}px;"
@@ -808,6 +809,13 @@ object OfficeHtmlConverter {
             val bottomPx = extractTwip(pgMar?.bottom, """w:bottom=["'](\d+)["']""", xmlText, 1440L)
             val leftPx = extractTwip(pgMar?.left, """w:left=["'](\d+)["']""", xmlText, 1440L)
 
+            val rawType = try {
+                sectPr.type?.`val`?.toString()
+            } catch (_: Exception) { null }
+            val sectType = rawType
+                ?: (if (xmlText.isNotEmpty()) Regex("""<w:type\s+[^>]*w:val=["']([^"']+)["']""").find(xmlText)?.groupValues?.get(1) else null)
+                ?: "nextPage"
+
             DocSectionProps(
                 widthPx = widthPx.coerceIn(200, 4000),
                 heightPx = heightPx.coerceIn(200, 4000),
@@ -815,7 +823,8 @@ object OfficeHtmlConverter {
                 marginTopPx = topPx.coerceIn(0, 400),
                 marginRightPx = rightPx.coerceIn(0, 400),
                 marginBottomPx = bottomPx.coerceIn(0, 400),
-                marginLeftPx = leftPx.coerceIn(0, 400)
+                marginLeftPx = leftPx.coerceIn(0, 400),
+                sectionType = sectType
             )
         } catch (_: Exception) {
             DEFAULT_SECTION_PROPS
@@ -1400,8 +1409,12 @@ object OfficeHtmlConverter {
                     val pSectPr = p?.ctp?.pPr?.sectPr
                     if (pSectPr != null) {
                         val props = parseSectionProps(pSectPr)
-                        sections.add(SectionBucket(props, currentElements))
-                        currentElements = mutableListOf()
+                        val isContinuous = props.sectionType.equals("continuous", ignoreCase = true) ||
+                                           props.sectionType.equals("nextColumn", ignoreCase = true)
+                        if (!isContinuous) {
+                            sections.add(SectionBucket(props, currentElements))
+                            currentElements = mutableListOf()
+                        }
                     }
                 }
             }

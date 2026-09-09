@@ -374,6 +374,26 @@ class OfficeHtmlConverterTest {
     }
 
     @Test
+    fun testContinuousSectionBreakDoesNotCreateNewPage() {
+        val file = findTestFile("continuous_section_test.docx")
+        assertNotNull("continuous_section_test.docx must be found", file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "continuous_section_test.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // Continuous break must NOT start a new page card
+            val paperCount = Regex("""<div class='doc-paper'""").findAll(html).count()
+            assertEquals("Continuous section break must stay on the same page card (expected 1 doc-paper)", 1, paperCount)
+
+            // Both paragraphs should exist on the same page
+            assertTrue(html.contains("Header Section Before Continuous Break"))
+            assertTrue(html.contains("Body Paragraph After Continuous Break On Same Page"))
+            println("Verified continuous section break does not create spurious page cards")
+        }
+    }
+
+    @Test
     fun testPageDimensionsCustomMargins() {
         val file = findTestFile("phone_doc.docx") ?: return
         FileInputStream(file).use { fis ->
