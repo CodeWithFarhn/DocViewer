@@ -2,6 +2,7 @@ package com.example.docviewer
 
 import com.example.docviewer.office.OfficeConvertResult
 import com.example.docviewer.office.OfficeHtmlConverter
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -382,10 +383,12 @@ class OfficeHtmlConverterTest {
 
             // phone_doc has 4 sections with custom narrow margins: top=1420 (95px), right=708 (47px), bottom=280 (19px), left=566 (38px)
             val paperCount = Regex("""<div class='doc-paper'""").findAll(html).count()
-            println("phone_doc.docx section count: $paperCount")
+            val imgCount = Regex("""<img\s+""").findAll(html).count()
+            println("phone_doc.docx section count: $paperCount, img count: $imgCount")
+            assertEquals("phone_doc.docx should have exactly 16 deduplicated img tags", 16, imgCount)
             assertTrue("Expected at least 1 section", paperCount >= 1)
             assertTrue("HTML should contain custom margins (padding: 95px 47px 19px 38px)", html.contains("padding: 95px 47px 19px 38px"))
-            println("Verified phone_doc.docx custom margins: top 95px, right 47px, bottom 19px, left 38px")
+            println("Verified phone_doc.docx custom margins and 16 deduplicated images")
         }
     }
 

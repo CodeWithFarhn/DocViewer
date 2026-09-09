@@ -1650,33 +1650,39 @@ object OfficeHtmlConverter {
     ): String {
         val out = StringBuilder()
 
-        // 1. Embedded Pictures (Inline)
+        // 1. Embedded Pictures (POI 5.2.2 traverses both inline and anchored drawings)
         val runPics = try { run.embeddedPictures } catch (_: Exception) { null }
+        var hasRenderedPics = false
         if (!runPics.isNullOrEmpty()) {
             for (pic in runPics) {
-                renderPictureData(pic.pictureData, out)
+                if (pic.pictureData != null) {
+                    renderPictureData(pic.pictureData, out)
+                    hasRenderedPics = true
+                }
             }
         }
 
-        // 2. Anchored Pictures (<wp:anchor>)
-        try {
-            val ctr = run.ctr
-            if (ctr != null) {
-                for (drawing in ctr.drawingList) {
-                    for (anchor in drawing.anchorList) {
-                        val xml = anchor.xmlText()
-                        val rIdMatch = Regex("""embed=["']([^"']+)["']""").find(xml)
-                        val rId = rIdMatch?.groupValues?.get(1)
-                        if (!rId.isNullOrBlank()) {
-                            val picData = document.getPictureDataByID(rId)
-                            if (picData != null) {
-                                renderPictureData(picData, out)
+        // 2. Anchored Pictures (<wp:anchor>) fallback - ONLY if embeddedPictures returned empty
+        if (!hasRenderedPics) {
+            try {
+                val ctr = run.ctr
+                if (ctr != null) {
+                    for (drawing in ctr.drawingList) {
+                        for (anchor in drawing.anchorList) {
+                            val xml = anchor.xmlText()
+                            val rIdMatch = Regex("""embed=["']([^"']+)["']""").find(xml)
+                            val rId = rIdMatch?.groupValues?.get(1)
+                            if (!rId.isNullOrBlank()) {
+                                val picData = document.getPictureDataByID(rId)
+                                if (picData != null) {
+                                    renderPictureData(picData, out)
+                                }
                             }
                         }
                     }
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
 
         // 3. Text Content & Styling
         val runText = run.text()
