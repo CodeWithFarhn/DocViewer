@@ -35,6 +35,13 @@ sealed class OfficeConvertResult {
     data class Error(val message: String, val cause: Throwable? = null) : OfficeConvertResult()
 }
 
+data class DocPageBorder(
+    val style: String = "double",
+    val widthPx: Int = 3,
+    val colorHex: String = "000000",
+    val offsetPx: Int = 24
+)
+
 data class DocSectionProps(
     val widthPx: Int,
     val heightPx: Int,
@@ -43,10 +50,14 @@ data class DocSectionProps(
     val marginRightPx: Int,
     val marginBottomPx: Int,
     val marginLeftPx: Int,
-    val sectionType: String = "nextPage"
+    val sectionType: String = "nextPage",
+    val pageBorder: DocPageBorder? = null
 ) {
     fun toPaperInlineStyle(): String {
-        return "width: ${widthPx}px; min-width: ${widthPx}px; min-height: ${heightPx}px; padding: ${marginTopPx}px ${marginRightPx}px ${marginBottomPx}px ${marginLeftPx}px;"
+        val borderCss = if (pageBorder != null) {
+            "outline: ${pageBorder.widthPx}px ${pageBorder.style} #${pageBorder.colorHex}; outline-offset: -${pageBorder.offsetPx}px; "
+        } else ""
+        return "width: ${widthPx}px; min-width: ${widthPx}px; min-height: ${heightPx}px; padding: ${marginTopPx}px ${marginRightPx}px ${marginBottomPx}px ${marginLeftPx}px; $borderCss"
     }
 }
 
@@ -114,7 +125,42 @@ object OfficeHtmlConverter {
             return true
         }
 
+        // 4. Box-drawing characters, UML ASCII art, and diagrams
+        if (isDiagramLike(trimmed)) {
+            return true
+        }
+
+        // 5. C / Systems programming constructs & Linux system calls
+        if (lower.startsWith("#include") || lower.startsWith("#define") ||
+            lower.contains("pid_t ") || lower.contains("sem_t ") ||
+            lower.contains("pthread_") || lower.contains("shmget(") ||
+            lower.contains("shmat(") || lower.contains("sem_open(") ||
+            lower.contains("sem_wait(") || lower.contains("sem_post(") ||
+            lower.contains("fork()") || lower.contains("waitpid(") ||
+            lower.contains("select(") || lower.contains("fd_set ") ||
+            lower.contains("log_event(") || lower.contains("/proc/") ||
+            lower.contains("sigaction") || lower.contains("sigterm") ||
+            lower.contains("sigchld")) {
+            return true
+        }
+
+        // 6. Console / Terminal logs & CLI commands
+        if (Regex("""^\[\d{2}:\d{2}:\d{2}\]\s+\[[A-Z]+\]""").containsMatchIn(trimmed) ||
+            trimmed.startsWith("> add ") || trimmed.startsWith("$ ") || trimmed.startsWith("# ")) {
+            return true
+        }
+
         return false
+    }
+
+    fun isDiagramLike(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        return trimmed.any { it in "│─┌┐└┘├┤┬┴┼║═╔╗╚╝╠╣╦╩╬" } ||
+               trimmed.contains("+--") || trimmed.contains("|--") ||
+               trimmed.contains("-->") || trimmed.contains("<--") ||
+               (trimmed.startsWith("|") && trimmed.endsWith("|")) ||
+               (trimmed.startsWith("│") && trimmed.endsWith("│"))
     }
 
     fun resolveImageUrl(url: String): String {
@@ -180,6 +226,13 @@ object OfficeHtmlConverter {
                 min-height: 1056px;
                 margin: 0 auto 32px auto;
                 box-shadow: 0 4px 28px rgba(0, 0, 0, 0.5);
+                display: flex;
+                flex-direction: column;
+                justify-content: space-between;
+            }
+            body.mode-page .doc-page-content {
+                flex: 1 0 auto;
+                width: 100%;
             }
             body.mode-page .table-container {
                 width: 100%;
@@ -190,6 +243,21 @@ object OfficeHtmlConverter {
             body.mode-page h2 { font-size: 18px; }
             body.mode-page h3 { font-size: 16px; }
             body.mode-page p { font-size: 13.5px; line-height: 1.5; margin: 0 0 8px 0; }
+            body.mode-page p.doc-diagram-line,
+            body.mode-reading p.doc-diagram-line {
+                font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', Courier, monospace !important;
+                font-size: 11px !important;
+                line-height: 1.18 !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                white-space: pre !important;
+                overflow-x: auto !important;
+                color: #0F172A !important;
+                letter-spacing: 0px !important;
+                background: transparent !important;
+                border: none !important;
+                box-shadow: none !important;
+            }
             body.mode-page p.doc-code-line {
                 font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', Courier, monospace !important;
                 font-size: 12px !important;
@@ -361,21 +429,46 @@ object OfficeHtmlConverter {
                 flex-grow: 1;
             }
 
+            /* Table of Contents & Leader Tabs */
+            .doc-toc-line {
+                display: flex !important;
+                align-items: baseline !important;
+                justify-content: space-between !important;
+                width: 100% !important;
+                margin: 3px 0 !important;
+                font-size: 13.5px !important;
+                line-height: 1.4 !important;
+            }
+            .doc-tab-leader {
+                flex-grow: 1;
+                border-bottom: 1px dotted #94A3B8;
+                margin: 0 8px;
+                min-width: 16px;
+                height: 1px;
+                align-self: flex-end;
+                margin-bottom: 4px;
+            }
+
             /* Header & Footer */
             .doc-header {
                 border-bottom: 1px solid #E5E7EB;
-                padding-bottom: 12px;
-                margin-bottom: 24px;
-                color: #4B5563;
-                font-size: 13px;
+                padding-bottom: 8px;
+                margin-bottom: 20px;
+                color: #64748B;
+                font-size: 11.5px;
+                width: 100%;
             }
             .doc-footer {
                 border-top: 1px solid #E5E7EB;
                 padding-top: 14px;
-                margin-top: 36px;
-                color: #6B7280;
-                font-size: 12px;
-                text-align: center;
+                margin-top: auto;
+                color: #64748B;
+                font-size: 11.5px;
+                width: 100%;
+            }
+            body.mode-reading .doc-header,
+            body.mode-reading .doc-footer {
+                display: none !important;
             }
 
             /* Tables */
@@ -816,6 +909,32 @@ object OfficeHtmlConverter {
                 ?: (if (xmlText.isNotEmpty()) Regex("""<w:type\s+[^>]*w:val=["']([^"']+)["']""").find(xmlText)?.groupValues?.get(1) else null)
                 ?: "nextPage"
 
+            val pgBordersTag = if (xmlText.isNotEmpty()) {
+                Regex("""<w:pgBorders[^>]*>(.*?)</w:pgBorders>""", RegexOption.DOT_MATCHES_ALL).find(xmlText)?.value
+            } else null
+
+            val pageBorder = if (pgBordersTag != null) {
+                val valMatch = Regex("""w:val=["']([^"']+)["']""").find(pgBordersTag)?.groupValues?.get(1) ?: "single"
+                val szMatch = Regex("""w:sz=["'](\d+)["']""").find(pgBordersTag)?.groupValues?.get(1)?.toIntOrNull() ?: 4
+                val colorMatch = Regex("""w:color=["']([^"']+)["']""").find(pgBordersTag)?.groupValues?.get(1)
+                val spaceMatch = Regex("""w:space=["'](\d+)["']""").find(pgBordersTag)?.groupValues?.get(1)?.toIntOrNull() ?: 24
+
+                val cssStyle = when (valMatch.lowercase(Locale.ROOT)) {
+                    "double" -> "double"
+                    "dashed" -> "dashed"
+                    "dotted" -> "dotted"
+                    "triple" -> "double"
+                    else -> "solid"
+                }
+                val cssWidthPx = when (cssStyle) {
+                    "double" -> 4
+                    else -> (szMatch / 2).coerceIn(1, 6)
+                }
+                val cssColor = if (colorMatch.isNullOrBlank() || colorMatch.equals("auto", ignoreCase = true)) "000000" else colorMatch
+                val cssOffset = (spaceMatch * 4 / 3).coerceIn(12, 48)
+                DocPageBorder(cssStyle, cssWidthPx, cssColor, cssOffset)
+            } else null
+
             DocSectionProps(
                 widthPx = widthPx.coerceIn(200, 4000),
                 heightPx = heightPx.coerceIn(200, 4000),
@@ -824,7 +943,8 @@ object OfficeHtmlConverter {
                 marginRightPx = rightPx.coerceIn(0, 400),
                 marginBottomPx = bottomPx.coerceIn(0, 400),
                 marginLeftPx = leftPx.coerceIn(0, 400),
-                sectionType = sectType
+                sectionType = sectType,
+                pageBorder = pageBorder
             )
         } catch (_: Exception) {
             DEFAULT_SECTION_PROPS
@@ -1416,6 +1536,35 @@ object OfficeHtmlConverter {
         return css.toString()
     }
 
+    private fun extractSdtBodyElements(sdt: org.apache.poi.xwpf.usermodel.XWPFSDT): List<IBodyElement> {
+        val result = mutableListOf<IBodyElement>()
+        val content = sdt.content ?: return result
+        try {
+            val field = content.javaClass.getDeclaredField("bodyElements")
+            field.isAccessible = true
+            val list = field.get(content) as? List<*> ?: return result
+            for (item in list) {
+                when (item) {
+                    is IBodyElement -> result.add(item)
+                    is org.apache.poi.xwpf.usermodel.XWPFSDT -> result.addAll(extractSdtBodyElements(item))
+                }
+            }
+        } catch (_: Exception) {}
+        return result
+    }
+
+    private fun flattenBodyElements(elements: List<IBodyElement>): List<IBodyElement> {
+        val flat = mutableListOf<IBodyElement>()
+        for (elem in elements) {
+            if (elem.elementType == BodyElementType.CONTENTCONTROL && elem is org.apache.poi.xwpf.usermodel.XWPFSDT) {
+                flat.addAll(flattenBodyElements(extractSdtBodyElements(elem)))
+            } else {
+                flat.add(elem)
+            }
+        }
+        return flat
+    }
+
     /**
      * Converts OOXML Word (.docx) with full styling, headers, footers, lists, colors, font sizes, tables, hyperlinks, and images.
      */
@@ -1431,12 +1580,15 @@ object OfficeHtmlConverter {
             val cascadedStyles = resolveStyleCascade(docDefaults, stylesMap)
             val stylesCss = generateStylesCss(docDefaults, cascadedStyles)
 
+            // Flatten body elements to include Table of Contents and Content Controls (SDT)
+            val flattenedElements = flattenBodyElements(document.bodyElements)
+
             // Partition body elements into sections
             data class SectionBucket(val props: DocSectionProps, val elements: List<IBodyElement>)
             val sections = mutableListOf<SectionBucket>()
             var currentElements = mutableListOf<IBodyElement>()
 
-            for (element in document.bodyElements) {
+            for (element in flattenedElements) {
                 currentElements.add(element)
                 if (element.elementType == BodyElementType.PARAGRAPH) {
                     val p = element as? XWPFParagraph
@@ -1474,47 +1626,90 @@ object OfficeHtmlConverter {
             }
             html.append("</head><body class='mode-page' data-doc-width='").append(bodyWidth).append("'>")
 
-            for ((sectionIdx, section) in sections.withIndex()) {
-                html.append("<div class='doc-paper' style='").append(section.props.toPaperInlineStyle()).append("'>")
-
-                // 1. Render Document Headers in the first section
-                if (sectionIdx == 0) {
-                    for (header in document.headerList) {
-                        var hasHeaderContent = false
-                        val headerSb = StringBuilder()
-                        headerSb.append("<div class='doc-header'>")
-                        for (element in header.bodyElements) {
-                            when (element.elementType) {
-                                BodyElementType.PARAGRAPH -> {
-                                    val p = element as? XWPFParagraph ?: continue
-                                    if (renderParagraph(p, headerSb, document, themeMap)) {
-                                        hasHeaderContent = true
-                                    }
-                                }
-                                BodyElementType.TABLE -> {
-                                    val table = element as? XWPFTable ?: continue
-                                    renderTable(table, headerSb, document, themeMap)
-                                    hasHeaderContent = true
-                                }
-                                else -> {}
+            fun renderHeaderBlock(): String {
+                if (document.headerList.isEmpty()) return ""
+                val headerSb = StringBuilder()
+                for (header in document.headerList) {
+                    val elements = flattenBodyElements(header.bodyElements)
+                    for (element in elements) {
+                        when (element.elementType) {
+                            BodyElementType.PARAGRAPH -> {
+                                val p = element as? XWPFParagraph ?: continue
+                                renderParagraph(p, headerSb, document, themeMap)
                             }
-                        }
-                        headerSb.append("</div>")
-                        if (hasHeaderContent) {
-                            html.append(headerSb)
+                            BodyElementType.TABLE -> {
+                                val table = element as? XWPFTable ?: continue
+                                renderTable(table, headerSb, document, themeMap)
+                            }
+                            else -> {}
                         }
                     }
                 }
+                val content = headerSb.toString().trim()
+                return if (content.isNotEmpty()) "<div class='doc-header'>$content</div>" else ""
+            }
 
-                // 2. Render Main Body Elements for this section
+            fun renderFooterBlock(pageNum: Int): String {
+                if (document.footerList.isEmpty()) return ""
+                val footerSb = StringBuilder()
+                for (footer in document.footerList) {
+                    val elements = flattenBodyElements(footer.bodyElements)
+                    for (element in elements) {
+                        when (element.elementType) {
+                            BodyElementType.PARAGRAPH -> {
+                                val p = element as? XWPFParagraph ?: continue
+                                renderParagraph(p, footerSb, document, themeMap)
+                            }
+                            BodyElementType.TABLE -> {
+                                val table = element as? XWPFTable ?: continue
+                                renderTable(table, footerSb, document, themeMap)
+                            }
+                            else -> {}
+                        }
+                    }
+                }
+                var content = footerSb.toString().trim()
+                if (content.isEmpty()) return ""
+                // Substitute dynamic page number in footer
+                content = content.replace(Regex("""(>)\s*\d+\s*(<)"""), "$1$pageNum$2")
+                                 .replace(Regex("""(\bpage\s+)\d+""", RegexOption.IGNORE_CASE), "$1$pageNum")
+                return "<div class='doc-footer'>$content</div>"
+            }
+
+            val headerHtml = renderHeaderBlock()
+            var globalPageNumber = 1
+
+            for ((sectionIdx, section) in sections.withIndex()) {
+                val paperStyle = section.props.toPaperInlineStyle()
                 var pageHasMeaningfulContent = false
+
+                val emitPageStart = {
+                    html.append("<div class='doc-paper' style='").append(paperStyle).append("'>")
+                    if (headerHtml.isNotEmpty()) {
+                        html.append(headerHtml)
+                    }
+                    html.append("<div class='doc-page-content'>")
+                }
+
+                val emitPageEnd = {
+                    html.append("</div>") // close doc-page-content
+                    val footerHtml = renderFooterBlock(globalPageNumber)
+                    if (footerHtml.isNotEmpty()) {
+                        html.append(footerHtml)
+                    }
+                    html.append("</div>") // close doc-paper
+                    globalPageNumber++
+                }
+
+                emitPageStart()
+
                 val onContentRendered: () -> Unit = {
                     pageHasMeaningfulContent = true
                 }
                 val triggerPageBreak: () -> Unit = {
                     if (pageHasMeaningfulContent) {
-                        html.append("</div>")
-                        html.append("<div class='doc-paper' style='").append(section.props.toPaperInlineStyle()).append("'>")
+                        emitPageEnd()
+                        emitPageStart()
                         pageHasMeaningfulContent = false
                     }
                 }
@@ -1534,36 +1729,7 @@ object OfficeHtmlConverter {
                     }
                 }
 
-                // 3. Render Document Footers in the last section
-                if (sectionIdx == sections.lastIndex) {
-                    for (footer in document.footerList) {
-                        var hasFooterContent = false
-                        val footerSb = StringBuilder()
-                        footerSb.append("<div class='doc-footer'>")
-                        for (element in footer.bodyElements) {
-                            when (element.elementType) {
-                                BodyElementType.PARAGRAPH -> {
-                                    val p = element as? XWPFParagraph ?: continue
-                                    if (renderParagraph(p, footerSb, document, themeMap)) {
-                                        hasFooterContent = true
-                                    }
-                                }
-                                BodyElementType.TABLE -> {
-                                    val table = element as? XWPFTable ?: continue
-                                    renderTable(table, footerSb, document, themeMap)
-                                    hasFooterContent = true
-                                }
-                                else -> {}
-                            }
-                        }
-                        footerSb.append("</div>")
-                        if (hasFooterContent) {
-                            html.append(footerSb)
-                        }
-                    }
-                }
-
-                html.append("</div>")
+                emitPageEnd()
             }
 
             html.append("</body></html>")
@@ -1645,11 +1811,17 @@ object OfficeHtmlConverter {
         val styleId = paragraph.styleID ?: paragraph.style
         val styleClass = if (!styleId.isNullOrBlank()) " doc-style-${sanitizeCssClass(styleId)}" else ""
 
+        val rawPlainText = paragraph.text ?: ""
+        val isDiagram = isDiagramLike(rawPlainText)
+        val isCode = !isDiagram && isCodeLike(rawPlainText)
+        val isToc = pStyle.contains("toc")
+
         val emitContentBlock = { content: String ->
             val hasVisibleText = content.replace(Regex("<[^>]+>"), "").any { !it.isWhitespace() } || content.contains("<img")
             if (hasVisibleText) {
                 onContentRendered?.invoke()
             }
+
             if (isList) {
                 val level = try { paragraph.numIlvl?.toInt() ?: 0 } catch (_: Exception) { 0 }
                 val indentPx = 20 * level
@@ -1661,16 +1833,28 @@ object OfficeHtmlConverter {
                 html.append(content)
                 html.append("</").append(tag).append(">")
                 html.append("</div></div>")
+            } else if (isDiagram) {
+                html.append("<p class='doc-diagram-line'>").append(content).append("</p>")
+            } else if (isCode) {
+                html.append("<p class='doc-code-line'>").append(content).append("</p>")
+            } else if (isToc) {
+                html.append("<div class='doc-toc-line").append(styleClass).append("'>").append(content).append("</div>")
             } else {
-                val rawPlainText = paragraph.text ?: ""
-                if (isCodeLike(rawPlainText)) {
-                    html.append("<p class='doc-code-line'>").append(content).append("</p>")
-                } else {
-                    val classAttr = "$alignClass$styleClass".trim()
-                    val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
-                    html.append("<").append(tag).append(" class='").append(classAttr).append("'$styleAttr>")
-                    html.append(content)
-                    html.append("</").append(tag).append(">")
+                val classAttr = "$alignClass$styleClass".trim()
+                val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
+                html.append("<").append(tag).append(" class='").append(classAttr).append("'$styleAttr>")
+                html.append(content)
+                html.append("</").append(tag).append(">")
+            }
+        }
+
+        // Bookmark anchors for TOC jump links
+        val bmList = try { paragraph.ctp?.bookmarkStartList } catch (_: Exception) { null }
+        if (!bmList.isNullOrEmpty()) {
+            for (bm in bmList) {
+                val bmName = bm.name
+                if (!bmName.isNullOrBlank() && !bmName.startsWith("_GoBack")) {
+                    html.append("<a id='").append(escapeHtml(bmName)).append("'></a>")
                 }
             }
         }
@@ -1689,7 +1873,9 @@ object OfficeHtmlConverter {
             // pagination will be substantially improved but not pixel-perfect for documents where these hints
             // are stale or missing, and that's an accepted, permanent limitation, not a bug to keep chasing.
             val breakType = getRunPageBreak(run)
-            if (breakType != DocPageBreakType.NONE && onPageBreak != null) {
+            if (breakType == DocPageBreakType.LAST_RENDERED_BREAK && isDiagram) {
+                // Suppress soft cached break inside an ASCII diagram to keep it whole
+            } else if (breakType != DocPageBreakType.NONE && onPageBreak != null) {
                 if (runsContent.isNotEmpty()) {
                     emitContentBlock(runsContent.toString())
                     runsContent.setLength(0)
@@ -1781,7 +1967,15 @@ object OfficeHtmlConverter {
             } catch (_: Exception) {}
         }
 
-        // 3. Text Content & Styling
+        // 3. Tab handling (<w:tab/>)
+        val hasTab = try {
+            run.ctr?.tabList?.isNotEmpty() == true || run.ctr?.xmlText()?.contains("<w:tab") == true
+        } catch (_: Exception) { false }
+        if (hasTab) {
+            out.append("<span class='doc-tab-leader'></span>")
+        }
+
+        // 4. Text Content & Styling
         val runText = run.text()
         if (!runText.isNullOrEmpty()) {
             val spanStyles = StringBuilder()
@@ -1803,7 +1997,16 @@ object OfficeHtmlConverter {
 
             val fontFamily = run.fontFamily
             if (!fontFamily.isNullOrBlank()) {
-                spanStyles.append("font-family:'${escapeHtml(fontFamily)}', sans-serif;")
+                val isMonospace = fontFamily.contains("Courier", ignoreCase = true) ||
+                                  fontFamily.contains("Consolas", ignoreCase = true) ||
+                                  fontFamily.contains("Mono", ignoreCase = true) ||
+                                  fontFamily.contains("Code", ignoreCase = true)
+                if (isMonospace) {
+                    spanStyles.append("font-family:'${escapeHtml(fontFamily)}', 'Courier New', Courier, monospace !important;")
+                    spanStyles.append("white-space:pre-wrap !important;")
+                } else {
+                    spanStyles.append("font-family:'${escapeHtml(fontFamily)}', sans-serif;")
+                }
             }
 
             var formatted = escapeHtml(runText).replace("\n", "<br>")

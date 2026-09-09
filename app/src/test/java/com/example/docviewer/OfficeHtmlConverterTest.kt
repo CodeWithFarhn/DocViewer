@@ -557,4 +557,80 @@ class OfficeHtmlConverterTest {
             println("Verified OS_LAB_Report_Final.docx pagination overhaul with proper boundaries for cover page, acknowledgement, and abstract")
         }
     }
+
+    @Test
+    fun testTableOfContentsAndSdtExtraction() {
+        val file = findTestFile("OS_LAB_Report_Final.docx")
+        assertNotNull(file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "OS_LAB_Report_Final.docx")
+            assertTrue(result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // Verify Table of Contents is extracted and rendered
+            assertTrue("Should contain Table of Contents header", html.contains("Table of Contents"))
+            assertTrue("Should contain doc-toc-line items", html.contains("doc-toc-line"))
+            assertTrue("Should contain dot leaders for TOC entries", html.contains("doc-tab-leader"))
+            assertTrue("Should contain Introduction in TOC", html.contains("1. Introduction"))
+            assertTrue("Should contain Workflow in TOC", html.contains("6. Workflow"))
+            assertTrue("Should contain CSL320 in TOC", html.contains("10. CSL320 Implemented Concepts"))
+
+            // Verify TOC bookmark anchors exist
+            assertTrue("Should have bookmark anchor in document", html.contains("id=\"_Toc") || html.contains("id='_Toc"))
+
+            println("Verified Table of Contents and SDT extraction with dot leaders and bookmark anchors")
+        }
+    }
+
+    @Test
+    fun testAsciiDiagramMonospaceAndWhitespace() {
+        val file = findTestFile("OS_LAB_Report_Final.docx")
+        assertNotNull(file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "OS_LAB_Report_Final.docx")
+            assertTrue(result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // Verify ASCII diagram paragraphs use doc-diagram-line and monospace styling
+            assertTrue("Should contain doc-diagram-line class", html.contains("doc-diagram-line"))
+            assertTrue("CSS should specify monospace font for diagrams", html.contains("font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', Courier, monospace !important;"))
+            assertTrue("CSS should specify white-space: pre !important for diagrams", html.contains("white-space: pre !important;"))
+
+            // Verify runs specify monospace fallback
+            assertTrue("Runs with Courier New should have monospace fallback", html.contains("font-family:'Courier New', 'Courier New', Courier, monospace !important;"))
+
+            // Verify C code snippets are identified as doc-code-line
+            assertTrue("Should contain doc-code-line for C code", html.contains("doc-code-line"))
+
+            println("Verified ASCII diagram monospace font-family fallback and whitespace: pre preservation")
+        }
+    }
+
+    @Test
+    fun testPageBordersAndFootersWithPageNumbers() {
+        val file = findTestFile("OS_LAB_Report_Final.docx")
+        assertNotNull(file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "OS_LAB_Report_Final.docx")
+            assertTrue(result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // Verify page border outline
+            assertTrue("Should specify double page border outline", html.contains("outline: 4px double #000000") || html.contains("outline: 3px double #000000"))
+
+            // Verify per-page headers and footers exist
+            assertTrue("Should contain doc-header", html.contains("doc-header"))
+            assertTrue("Header should contain document title", html.contains("Memory Allocation Visualizer") && html.contains("CSL320"))
+            assertTrue("Should contain doc-footer", html.contains("doc-footer"))
+
+            // Verify dynamic page numbers across sheets
+            val footerMatches = Regex("""<div class='doc-footer'>.*?</div>""").findAll(html).map { it.value }.toList()
+            assertTrue("Should find footers across pages", footerMatches.size >= 10)
+            assertTrue("First footer should be page 1", footerMatches[0].contains(">1<"))
+            assertTrue("Second footer should be page 2", footerMatches[1].contains(">2<"))
+            assertTrue("Third footer should be page 3", footerMatches[2].contains(">3<"))
+
+            println("Verified page border outline, per-page headers, and dynamic footer page numbers")
+        }
+    }
 }
