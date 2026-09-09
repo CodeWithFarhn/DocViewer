@@ -518,4 +518,43 @@ class OfficeHtmlConverterTest {
             println("Verified style hierarchy cascade extraction, inheritance, and CSS classes for pbl.docx")
         }
     }
+
+    @Test
+    fun testPageBreakDetectionAndPaginationOverhaul() {
+        val file = findTestFile("OS_LAB_Report_Final.docx")
+        assertNotNull("OS_LAB_Report_Final.docx must exist in test corpus", file)
+        FileInputStream(file!!).use { fis ->
+            val result = OfficeHtmlConverter.convertWord(fis, "OS_LAB_Report_Final.docx")
+            assertTrue("Expected success", result is OfficeConvertResult.Success)
+            val html = (result as OfficeConvertResult.Success).html
+
+            // 1. Extract each .doc-paper card
+            val paperCards = html.split("<div class='doc-paper'").drop(1)
+            val paperCount = paperCards.size
+            println("OS_LAB_Report_Final.docx paginated into $paperCount pages")
+            assertTrue("Expected roughly ~20-22 pages (found $paperCount)", paperCount in 18..24)
+
+            for (i in 0 until minOf(5, paperCount)) {
+                val snippet = paperCards[i].replace(Regex("<[^>]+>"), " ").trim().take(80)
+                println("Page $i: $snippet")
+            }
+
+            // 2. Cover page stops at May 18, 2026 (does not contain Acknowledgement)
+            val page1 = paperCards[0]
+            assertTrue("Page 1 must contain cover page title", page1.contains("BAHRIA UNIVERSITY"))
+            assertTrue("Page 1 must stop at submission date", page1.contains("May 18, 202"))
+            assertFalse("Page 1 must NOT bleed into Acknowledgement", page1.contains("Acknowledgement"))
+
+            // 3. Acknowledgement is on its own page
+            val page2 = paperCards[1]
+            assertTrue("Page 2 must contain Acknowledgement", page2.contains("Acknowledgement"))
+            assertFalse("Page 2 must NOT bleed into Abstract", page2.contains("Abstract"))
+
+            // 4. Abstract is on its own page
+            val page3 = paperCards[2]
+            assertTrue("Page 3 must contain Abstract", page3.contains("Abstract"))
+
+            println("Verified OS_LAB_Report_Final.docx pagination overhaul with proper boundaries for cover page, acknowledgement, and abstract")
+        }
+    }
 }

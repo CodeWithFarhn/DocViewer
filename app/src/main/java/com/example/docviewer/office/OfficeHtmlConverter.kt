@@ -831,6 +831,40 @@ object OfficeHtmlConverter {
         }
     }
 
+    enum class DocPageBreakType {
+        NONE,
+        HARD_PAGE_BREAK,
+        LAST_RENDERED_BREAK
+    }
+
+    /**
+     * Detects run-level page breaks from explicit hard breaks or Word's cached rendering hints.
+     * Note: <w:lastRenderedPageBreak> is a cached, non-authoritative hint per the OOXML spec —
+     * pagination will be substantially improved but not pixel-perfect for documents where these hints
+     * are stale or missing, and that's an accepted, permanent limitation, not a bug to keep chasing.
+     */
+    fun getRunPageBreak(run: XWPFRun): DocPageBreakType {
+        val ctr = run.ctr ?: return DocPageBreakType.NONE
+        // 1. Explicit hard page breaks: <w:br w:type="page"/>
+        for (br in ctr.brList) {
+            val typeStr = try { br.type?.toString() } catch (_: Exception) { null }
+            if (typeStr.equals("page", ignoreCase = true)) {
+                return DocPageBreakType.HARD_PAGE_BREAK
+            }
+        }
+        val xml = try { ctr.xmlText() } catch (_: Exception) { "" }
+        if (xml.contains("""w:type="page"""") || xml.contains("""w:type='page'""")) {
+            return DocPageBreakType.HARD_PAGE_BREAK
+        }
+
+        // 2. Cached layout break hints from Word's layout engine: <w:lastRenderedPageBreak/>
+        if (ctr.lastRenderedPageBreakList.isNotEmpty() || xml.contains("<w:lastRenderedPageBreak")) {
+            return DocPageBreakType.LAST_RENDERED_BREAK
+        }
+
+        return DocPageBreakType.NONE
+    }
+
     fun mapBulletChar(raw: String, ilvl: Int): String {
         if (raw.isEmpty()) {
             return when (ilvl % 3) {
@@ -1473,15 +1507,28 @@ object OfficeHtmlConverter {
                 }
 
                 // 2. Render Main Body Elements for this section
+                var pageHasMeaningfulContent = false
+                val onContentRendered: () -> Unit = {
+                    pageHasMeaningfulContent = true
+                }
+                val triggerPageBreak: () -> Unit = {
+                    if (pageHasMeaningfulContent) {
+                        html.append("</div>")
+                        html.append("<div class='doc-paper' style='").append(section.props.toPaperInlineStyle()).append("'>")
+                        pageHasMeaningfulContent = false
+                    }
+                }
+
                 for (element in section.elements) {
                     when (element.elementType) {
                         BodyElementType.PARAGRAPH -> {
                             val p = element as? XWPFParagraph ?: continue
-                            renderParagraph(p, html, document, themeMap)
+                            renderParagraph(p, html, document, themeMap, triggerPageBreak, onContentRendered)
                         }
                         BodyElementType.TABLE -> {
                             val table = element as? XWPFTable ?: continue
                             renderTable(table, html, document, themeMap)
+                            pageHasMeaningfulContent = true
                         }
                         else -> {}
                     }
@@ -1536,7 +1583,9 @@ object OfficeHtmlConverter {
         paragraph: XWPFParagraph,
         html: StringBuilder,
         document: XWPFDocument,
-        themeMap: Map<String, String>
+        themeMap: Map<String, String>,
+        onPageBreak: (() -> Unit)? = null,
+        onContentRendered: (() -> Unit)? = null
     ): Boolean {
         val iRuns = try { paragraph.getIRuns() } catch (_: Exception) { emptyList() }
         val rawRuns = paragraph.runs
@@ -1548,9 +1597,19 @@ object OfficeHtmlConverter {
                 (run.ctr?.drawingList?.any { it.anchorList.isNotEmpty() } == true)
             } catch (_: Exception) { false }
         }
+        val hasAnyBreak = onPageBreak != null && rawRuns.any { run ->
+            getRunPageBreak(run) != DocPageBreakType.NONE
+        }
+        val pPrXml = try { paragraph.ctp?.pPr?.xmlText() ?: "" } catch (_: Exception) { "" }
+        val hasPageBreakBefore = onPageBreak != null && pPrXml.contains("<w:pageBreakBefore")
+
         val text = paragraph.text
-        if (text.isNullOrBlank() && !hasAnyPictures) {
+        if (text.isNullOrBlank() && !hasAnyPictures && !hasAnyBreak && !hasPageBreakBefore) {
             return false
+        }
+
+        if (hasPageBreakBefore) {
+            onPageBreak?.invoke()
         }
 
         val alignClass = when (paragraph.alignment) {
@@ -1583,12 +1642,62 @@ object OfficeHtmlConverter {
         val numId = try { paragraph.numID?.toString() } catch (_: Exception) { null }
         val isList = !numId.isNullOrBlank() && numId != "0"
 
+        val styleId = paragraph.styleID ?: paragraph.style
+        val styleClass = if (!styleId.isNullOrBlank()) " doc-style-${sanitizeCssClass(styleId)}" else ""
+
+        val emitContentBlock = { content: String ->
+            val hasVisibleText = content.replace(Regex("<[^>]+>"), "").any { !it.isWhitespace() } || content.contains("<img")
+            if (hasVisibleText) {
+                onContentRendered?.invoke()
+            }
+            if (isList) {
+                val level = try { paragraph.numIlvl?.toInt() ?: 0 } catch (_: Exception) { 0 }
+                val indentPx = 20 * level
+                val classAttr = "$alignClass$styleClass".trim()
+                html.append("<div class='doc-list-item doc-num-${numId}-${level}' style='margin-left:${indentPx}px;'>")
+                html.append("<span class='doc-list-bullet'></span>")
+                html.append("<div class='doc-list-content'>")
+                html.append("<").append(tag).append(" class='").append(classAttr).append("'>")
+                html.append(content)
+                html.append("</").append(tag).append(">")
+                html.append("</div></div>")
+            } else {
+                val rawPlainText = paragraph.text ?: ""
+                if (isCodeLike(rawPlainText)) {
+                    html.append("<p class='doc-code-line'>").append(content).append("</p>")
+                } else {
+                    val classAttr = "$alignClass$styleClass".trim()
+                    val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
+                    html.append("<").append(tag).append(" class='").append(classAttr).append("'$styleAttr>")
+                    html.append(content)
+                    html.append("</").append(tag).append(">")
+                }
+            }
+        }
+
+        var hasEmittedAny = false
         val runsContent = StringBuilder()
         val runsToProcess = if (iRuns.isNotEmpty()) iRuns else rawRuns
-        val styleId = paragraph.styleID ?: paragraph.style
 
         for (item in runsToProcess) {
             val run = item as? XWPFRun ?: continue
+
+            // Run-level page break detection:
+            // 1. Explicit hard page breaks: <w:br w:type="page"/>
+            // 2. Cached layout page breaks: <w:lastRenderedPageBreak/>
+            // Note: <w:lastRenderedPageBreak> is a cached, non-authoritative hint per the OOXML spec —
+            // pagination will be substantially improved but not pixel-perfect for documents where these hints
+            // are stale or missing, and that's an accepted, permanent limitation, not a bug to keep chasing.
+            val breakType = getRunPageBreak(run)
+            if (breakType != DocPageBreakType.NONE && onPageBreak != null) {
+                if (runsContent.isNotEmpty()) {
+                    emitContentBlock(runsContent.toString())
+                    runsContent.setLength(0)
+                    hasEmittedAny = true
+                }
+                onPageBreak.invoke()
+            }
+
             val hyperlinkUrl = if (run is XWPFHyperlinkRun) {
                 try {
                     val link = run.getHyperlink(document)
@@ -1607,37 +1716,12 @@ object OfficeHtmlConverter {
             }
         }
 
-        if (runsContent.isEmpty()) {
-            return false
+        if (runsContent.isNotEmpty()) {
+            emitContentBlock(runsContent.toString())
+            hasEmittedAny = true
         }
 
-        val styleClass = if (!styleId.isNullOrBlank()) " doc-style-${sanitizeCssClass(styleId)}" else ""
-
-        if (isList) {
-            val level = try { paragraph.numIlvl?.toInt() ?: 0 } catch (_: Exception) { 0 }
-            val indentPx = 20 * level
-            val classAttr = "$alignClass$styleClass".trim()
-            html.append("<div class='doc-list-item doc-num-${numId}-${level}' style='margin-left:${indentPx}px;'>")
-            html.append("<span class='doc-list-bullet'></span>")
-            html.append("<div class='doc-list-content'>")
-            html.append("<").append(tag).append(" class='").append(classAttr).append("'>")
-            html.append(runsContent)
-            html.append("</").append(tag).append(">")
-            html.append("</div></div>")
-        } else {
-            val rawPlainText = paragraph.text ?: ""
-            if (isCodeLike(rawPlainText)) {
-                html.append("<p class='doc-code-line'>").append(runsContent).append("</p>")
-            } else {
-                val classAttr = "$alignClass$styleClass".trim()
-                val styleAttr = if (styleBuilder.isNotEmpty()) " style='$styleBuilder'" else ""
-                html.append("<").append(tag).append(" class='").append(classAttr).append("'$styleAttr>")
-                html.append(runsContent)
-                html.append("</").append(tag).append(">")
-            }
-        }
-
-        return true
+        return hasEmittedAny
     }
 
     private fun renderPictureData(picData: XWPFPictureData?, out: StringBuilder) {
