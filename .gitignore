@@ -11,3 +11,6 @@ app/build
 local.properties
 .kotlin
 .vscode
+/assets/
+/scratch/
+/scripts/
